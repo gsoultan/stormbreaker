@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["stormbreaker", "stormbreaker-macros"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+license = "MIT"
+repository = "https://github.com/gsoultan/stormbreaker"
+authors = ["Gembit Soultan Shirazi"]

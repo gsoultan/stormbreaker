@@ -1,0 +1,22 @@
+[package]
+name = "stormbreaker"
+description = "A compile-time ORM for Rust: typed queries, cached statement shapes, and guarded migrations. A port of storm."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[features]
+default = ["sqlite"]
+sqlite = ["sqlx/sqlite"]
+postgres = ["sqlx/postgres"]
+
+[dependencies]
+stormbreaker-macros = { path = "../stormbreaker-macros", version = "0.1.0" }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio"] }
+tokio = { version = "1", features = ["sync"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

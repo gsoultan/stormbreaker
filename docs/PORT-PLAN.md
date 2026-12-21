@@ -1,0 +1,80 @@
+# Porting storm to Rust — the plan
+
+stormbreaker is a Rust port of [storm](https://github.com/gsoultan/storm), the
+compile-time ORM for Go. storm is large (about 170k lines of Go across ten
+SQL and NoSQL back ends), so the port lands in phases, one pull request each,
+with a working, tested core first.
+
+**Standing rule:** storm keeps moving. Every storm improvement is mirrored
+here: each phase ports storm's *current* `main`, and a storm change that
+touches a phase already ported gets a matching stormbreaker change.
+The storm revision each phase was checked against is recorded below.
+
+## How storm's ideas map to Rust
+
+| storm (Go) | stormbreaker (Rust) | Why |
+|---|---|---|
+| `storm generate` writes a package per table | `#[derive(Model)]` proc macro | Rust's compile-time code generation is the macro system; no separate build step, and the output is checked by the same compiler run. |
+| Model + `Schema` method with field pointers | Struct + `#[storm(...)]` attributes | Attributes are the idiomatic way to annotate fields; renames still follow the field because columns are typed constants (`User::EMAIL`). |
+| Shape mask → cached statement | Shape hash → cached statement (`cache.rs`) | Same thesis: a dynamic query's text is built once per structure and values are always bound. |
+| Dialect is a build-time parameter | Dialect is a zero-sized type parameter | Monomorphisation gives "no dialect branch at run time" for free. |
+| `Executor` port, four methods (ADR-0005) | `Executor` trait, two methods, plus `Database`/`Transaction` (ADR-0011) | Object-safe, so it can be decorated (hooks, caching, counting). `CopyFrom` and `Batch` come back with phase 3. |
+| caduceus, storm's own pure-Go drivers | [sqlx](https://github.com/launchbadge/sqlx) | sqlx is Rust's pure-Rust PostgreSQL/MySQL client plus a bundled SQLite, async on tokio. Writing our own drivers is out of scope; only `driver/` names sqlx. |
+| `migrate.Auto` + `DestructiveError` | `migrate::auto` + `Error::Destructive` | Same contract: refuse the whole plan, advisory lock, plan after the lock, one transaction. |
+| `AutoOptions.Accept` | `AutoOptions::accept` | Same. |
+| SQLite table rebuild | Same, `ChangeKind::RebuildTable` | Same guard, plus `PRAGMA foreign_key_check` before commit. |
+| Typed constraint errors | `Error::Constraint(ConstraintError)` | Same: one handler for every engine. |
+
+## Phases
+
+### Phase 1 — core (this PR)
+
+Checked against storm `main` at `ad7b640` (caduceus v0.3.0).
+
+- [x] `#[derive(Model)]`: table definition as a `const`, positional row decoder, typed column constants, `renamed_from`, `unique`, `index`, multi-column `index(...)`, `max_len`, `default`, `skip`.
+- [x] Types: `bool`, `i16`, `i32`, `i64`, `f32`, `f64`, `String`, `Vec<u8>`, `Option<T>`.
+- [x] Typed query builder: `eq/ne/lt/le/gt/ge/like/is_in/not_in/between/is_null`, `and/or/not`, order, limit/offset (bound), `all/first/count/exists`, filtered `update`/`delete` (unfiltered refused unless `delete_all`).
+- [x] Statement-shape cache; `= NULL` lowered to `IS NULL`.
+- [x] CRUD by key: `insert` (generated key read back with `RETURNING`), `update`, `delete`, `find`, `get`.
+- [x] Dialects: PostgreSQL, SQLite (runtime + migrations); MySQL/MariaDB (SQL and DDL rendering only).
+- [x] Migrations: introspection (PostgreSQL, SQLite), diff, `plan`, `auto` with the destructive guard (drops, narrowing, NOT NULL tightening, NOT NULL without default, index drops), `accept`, `declared_only`, PostgreSQL advisory lock, SQLite rebuild.
+- [x] Tests: unit tests for the diff, SQL pinned per dialect, end to end on SQLite, end to end on PostgreSQL 16 (including four concurrent migrators).
+
+### Phase 2 — writes and hooks
+
+- Hooks: statement hooks as an `Executor` decorator (`Before`/`After`), and lifecycle hooks (`before_create`, `after_create`, `before_update`, ...) that receive the caller's executor so they write in its transaction.
+- Dirty tracking: generated setters and a dirty mask, so `update` writes only changed columns.
+- Upsert (`ON CONFLICT` / `ON DUPLICATE KEY`), with every unique index as a conflict target; bulk insert.
+- Soft delete, with the partial unique index scoped to live rows and the predicate on every read path.
+- Row locking: `for_update`, `skip_locked`, `no_wait`, `for_share`.
+- Foreign keys in the model (single and composite), diffed and FK-ordered.
+- Defaults diffed; `CHECK` constraints.
+- More types behind features: `uuid`, `chrono`/`time`, `rust_decimal`, `serde_json` (jsonb), arrays.
+
+### Phase 3 — reads beyond one table
+
+- Relations as fetch plans that change the type (`User::with_posts()` returns `UserWithPosts`), so an unloaded relation is a compile error. One query per relation, no N+1.
+- Declared joins, projections, aggregates, `GROUP BY`/`HAVING`, unions, top-N per group, anti-joins, many-to-many.
+- Full-text search: PostgreSQL `tsvector`/`websearch_to_tsquery` with GIN indexes, MySQL `FULLTEXT`/`MATCH ... AGAINST`, SQLite FTS5.
+- Typed raw SQL escape hatch, checked against a dev database at build time (a `sql!` macro that `PREPARE`s), composable as a join source.
+- `copy_from` (PostgreSQL `COPY`) and pipelined batches, restoring the full four-method port.
+
+### Phase 4 — more engines
+
+- MySQL/MariaDB at run time (sqlx-mysql), with `auto` and introspection.
+- SQL Server (tiberius), Oracle (experimental), CockroachDB (PostgreSQL client, with its refusals), ClickHouse (emulated keys and counts).
+- Functions, views and triggers as part of the model; partitions; range types.
+
+### Phase 5 — beyond SQL, and the tooling
+
+- MongoDB back end (official `mongodb` crate).
+- Redis: the read-through query cache (`qcache`) as an `Executor` decorator, with Redis as its store (`redis` crate).
+- Cassandra/ScyllaDB (scylla crate).
+- Sharding with the shard key in the type.
+- CLI: `stormbreaker import` (database → model source), `diff`, `verify`, `ddl`.
+- Benchmarks against sqlx, diesel and sea-orm, measured the way storm's `bench/` measures against pgx, sqlc and ent.
+
+## What is not ported, and why
+
+- **storm's own wire-protocol decoders** (`runtime/mydec`, `msdec`, the binary PostgreSQL decoders). sqlx already decodes the binary protocols; re-implementing them would be porting caduceus, which this project decided not to do.
+- **Go-specific tooling**: `tool/discover` (source analysis of a Go module), `cmd/genbench`, the `archcheck` rules about Go files per folder. Rust's module system and `cargo clippy` take their place.
