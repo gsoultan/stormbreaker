@@ -6,7 +6,7 @@
 //! time. This is storm's "the dialect is a compile-time parameter" rule,
 //! carried over with the tool Rust has for it.
 
-use crate::schema::{Column, ColumnType, Index};
+use crate::schema::{Column, ColumnType, ForeignKey, Index};
 
 /// One SQL engine's spelling of the things stormbreaker emits.
 pub trait Dialect: Send + Sync + 'static {
@@ -17,6 +17,10 @@ pub trait Dialect: Send + Sync + 'static {
     /// Whether a column type or nullability change needs the table rebuilt
     /// (SQLite has no `ALTER COLUMN`).
     const REBUILD_TO_ALTER: bool = false;
+    /// Whether `SELECT ... FOR UPDATE` and its relatives exist.
+    const ROW_LOCKS: bool = true;
+    /// Whether an index can have a WHERE clause.
+    const PARTIAL_INDEXES: bool = true;
 
     /// Appends `ident`, quoted.
     fn quote(buf: &mut String, ident: &str);
@@ -60,7 +64,7 @@ pub trait Dialect: Send + Sync + 'static {
         None
     }
 
-    fn create_table(name: &str, cols: &[(Column, String)]) -> String {
+    fn create_table(name: &str, cols: &[(Column, String)], fks: &[ForeignKey]) -> String {
         let mut s = String::from("CREATE TABLE ");
         Self::quote(&mut s, name);
         s.push_str(" (\n");
@@ -71,8 +75,102 @@ pub trait Dialect: Send + Sync + 'static {
             s.push_str("    ");
             s.push_str(&Self::column_ddl(c, ty));
         }
+        for f in fks {
+            s.push_str(",\n    ");
+            s.push_str(&Self::foreign_key_ddl(name, f));
+        }
         s.push_str("\n)");
         s
+    }
+
+    /// `CONSTRAINT name FOREIGN KEY (...) REFERENCES t (...) ON DELETE ...`.
+    fn foreign_key_ddl(table: &str, f: &ForeignKey) -> String {
+        let mut s = String::from("CONSTRAINT ");
+        let name = f
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("{table}_{}_fkey", f.columns.join("_")));
+        Self::quote(&mut s, &name);
+        s.push_str(" FOREIGN KEY (");
+        Self::quote_list(&mut s, &f.columns);
+        s.push_str(") REFERENCES ");
+        Self::quote(&mut s, &f.ref_table);
+        s.push_str(" (");
+        Self::quote_list(&mut s, &f.ref_columns);
+        s.push(')');
+        if f.on_delete != "NO ACTION" {
+            s.push_str(" ON DELETE ");
+            s.push_str(&f.on_delete);
+        }
+        s
+    }
+
+    /// Appends a comma-separated list of quoted identifiers.
+    fn quote_list(buf: &mut String, idents: &[String]) {
+        for (i, c) in idents.iter().enumerate() {
+            if i > 0 {
+                buf.push_str(", ");
+            }
+            Self::quote(buf, c);
+        }
+    }
+
+    fn add_foreign_key(table: &str, f: &ForeignKey) -> String {
+        let mut s = String::from("ALTER TABLE ");
+        Self::quote(&mut s, table);
+        s.push_str(" ADD ");
+        s.push_str(&Self::foreign_key_ddl(table, f));
+        s
+    }
+
+    fn drop_foreign_key(table: &str, name: &str) -> String {
+        let mut s = String::from("ALTER TABLE ");
+        Self::quote(&mut s, table);
+        s.push_str(" DROP CONSTRAINT ");
+        Self::quote(&mut s, name);
+        s
+    }
+
+    /// Appends the row-lock clause of a locking read.
+    fn lock_clause(buf: &mut String, share: bool, wait: crate::query::LockWait) {
+        buf.push_str(if share { " FOR SHARE" } else { " FOR UPDATE" });
+        match wait {
+            crate::query::LockWait::Wait => {}
+            crate::query::LockWait::SkipLocked => buf.push_str(" SKIP LOCKED"),
+            crate::query::LockWait::NoWait => buf.push_str(" NOWAIT"),
+        }
+    }
+
+    /// Appends the conflict clause of an upsert. `update` empty means do
+    /// nothing on conflict.
+    fn on_conflict(buf: &mut String, target: &[&str], predicate: Option<&str>, update: &[&str]) {
+        buf.push_str(" ON CONFLICT (");
+        for (i, c) in target.iter().enumerate() {
+            if i > 0 {
+                buf.push_str(", ");
+            }
+            Self::quote(buf, c);
+        }
+        buf.push(')');
+        if let Some(p) = predicate {
+            // A partial unique index is a conflict target only when the
+            // statement repeats its predicate.
+            buf.push_str(" WHERE ");
+            buf.push_str(p);
+        }
+        if update.is_empty() {
+            buf.push_str(" DO NOTHING");
+            return;
+        }
+        buf.push_str(" DO UPDATE SET ");
+        for (i, c) in update.iter().enumerate() {
+            if i > 0 {
+                buf.push_str(", ");
+            }
+            Self::quote(buf, c);
+            buf.push_str(" = excluded.");
+            Self::quote(buf, c);
+        }
     }
 
     fn drop_table(name: &str) -> String {
@@ -129,13 +227,12 @@ pub trait Dialect: Send + Sync + 'static {
         s.push_str(" ON ");
         Self::quote(&mut s, table);
         s.push_str(" (");
-        for (n, c) in i.columns.iter().enumerate() {
-            if n > 0 {
-                s.push_str(", ");
-            }
-            Self::quote(&mut s, c);
-        }
+        Self::quote_list(&mut s, &i.columns);
         s.push(')');
+        if let Some(p) = i.predicate.as_deref().filter(|_| Self::PARTIAL_INDEXES) {
+            s.push_str(" WHERE ");
+            s.push_str(p);
+        }
         s
     }
 
@@ -185,6 +282,12 @@ impl Dialect for Postgres {
             ColumnType::Text => "text".into(),
             ColumnType::Varchar(n) => format!("varchar({n})"),
             ColumnType::Bytes => "bytea".into(),
+            ColumnType::Uuid => "uuid".into(),
+            ColumnType::Timestamp => "timestamp with time zone".into(),
+            ColumnType::DateTime => "timestamp without time zone".into(),
+            ColumnType::Date => "date".into(),
+            ColumnType::Json => "jsonb".into(),
+            ColumnType::Decimal => "numeric".into(),
         }
     }
 
@@ -261,6 +364,38 @@ pub struct MySql;
 impl Dialect for MySql {
     const NAME: &'static str = "mysql";
     const RETURNING: bool = false;
+    // MySQL has no partial index. A soft-delete table's unique index there
+    // covers deleted rows too; phase 4 replaces it with a generated column.
+    const PARTIAL_INDEXES: bool = false;
+
+    fn drop_foreign_key(table: &str, name: &str) -> String {
+        let mut s = String::from("ALTER TABLE ");
+        Self::quote(&mut s, table);
+        s.push_str(" DROP FOREIGN KEY ");
+        Self::quote(&mut s, name);
+        s
+    }
+
+    fn on_conflict(buf: &mut String, target: &[&str], _predicate: Option<&str>, update: &[&str]) {
+        // MySQL checks every unique key, not a named one.
+        buf.push_str(" ON DUPLICATE KEY UPDATE ");
+        if update.is_empty() {
+            // "Do nothing": assign a target column to itself.
+            Self::quote(buf, target[0]);
+            buf.push_str(" = ");
+            Self::quote(buf, target[0]);
+            return;
+        }
+        for (i, c) in update.iter().enumerate() {
+            if i > 0 {
+                buf.push_str(", ");
+            }
+            Self::quote(buf, c);
+            buf.push_str(" = VALUES(");
+            Self::quote(buf, c);
+            buf.push(')');
+        }
+    }
 
     fn quote(buf: &mut String, ident: &str) {
         quote_with(buf, ident, '`')
@@ -285,6 +420,12 @@ impl Dialect for MySql {
             ColumnType::Text => "longtext".into(),
             ColumnType::Varchar(n) => format!("varchar({n})"),
             ColumnType::Bytes => "longblob".into(),
+            ColumnType::Uuid => "char(36)".into(),
+            ColumnType::Timestamp => "timestamp(6)".into(),
+            ColumnType::DateTime => "datetime(6)".into(),
+            ColumnType::Date => "date".into(),
+            ColumnType::Json => "json".into(),
+            ColumnType::Decimal => "decimal(65,30)".into(),
         }
     }
 
@@ -338,6 +479,7 @@ impl Dialect for Sqlite {
     const NAME: &'static str = "sqlite";
     const RETURNING: bool = true;
     const REBUILD_TO_ALTER: bool = true;
+    const ROW_LOCKS: bool = false;
 
     fn quote(buf: &mut String, ident: &str) {
         quote_with(buf, ident, '"')
@@ -369,6 +511,15 @@ impl Dialect for Sqlite {
             ColumnType::Text => "TEXT".into(),
             ColumnType::Varchar(n) => format!("VARCHAR({n})"),
             ColumnType::Bytes => "BLOB".into(),
+            // Stored as text. Alone, these names get NUMERIC affinity, which
+            // would turn a decimal '1.50' into 1.5; the TEXT in the name
+            // gives them TEXT affinity, so values are kept verbatim.
+            ColumnType::Uuid => "UUID TEXT".into(),
+            ColumnType::Timestamp => "TIMESTAMP TEXT".into(),
+            ColumnType::DateTime => "DATETIME TEXT".into(),
+            ColumnType::Date => "DATE TEXT".into(),
+            ColumnType::Json => "JSON TEXT".into(),
+            ColumnType::Decimal => "DECIMAL TEXT".into(),
         }
     }
 

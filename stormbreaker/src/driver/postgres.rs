@@ -34,6 +34,12 @@ fn bind_all<'q>(mut q: Query<'q>, args: &'q [Value]) -> Query<'q> {
                 ColumnType::Double => q.bind(None::<f64>),
                 ColumnType::Text | ColumnType::Varchar(_) => q.bind(None::<String>),
                 ColumnType::Bytes => q.bind(None::<Vec<u8>>),
+                ColumnType::Uuid => q.bind(None::<uuid::Uuid>),
+                ColumnType::Timestamp => q.bind(None::<chrono::DateTime<chrono::Utc>>),
+                ColumnType::DateTime => q.bind(None::<chrono::NaiveDateTime>),
+                ColumnType::Date => q.bind(None::<chrono::NaiveDate>),
+                ColumnType::Json => q.bind(None::<sqlx::types::Json<serde_json::Value>>),
+                ColumnType::Decimal => q.bind(None::<rust_decimal::Decimal>),
             },
             Value::Bool(b) => q.bind(*b),
             Value::I16(n) => q.bind(*n),
@@ -43,6 +49,12 @@ fn bind_all<'q>(mut q: Query<'q>, args: &'q [Value]) -> Query<'q> {
             Value::F64(f) => q.bind(*f),
             Value::Text(s) => q.bind(s.as_str()),
             Value::Bytes(b) => q.bind(b.as_slice()),
+            Value::Uuid(u) => q.bind(*u),
+            Value::Timestamp(t) => q.bind(*t),
+            Value::DateTime(t) => q.bind(*t),
+            Value::Date(d) => q.bind(*d),
+            Value::Json(j) => q.bind(sqlx::types::Json(j)),
+            Value::Decimal(d) => q.bind(*d),
         };
     }
     q
@@ -69,6 +81,16 @@ fn read_row(row: &PgRow) -> Result<Row> {
                 Value::Text(row.try_get_unchecked::<String, _>(i).map_err(super::map_err)?)
             }
             "BYTEA" => Value::Bytes(row.try_get(i).map_err(super::map_err)?),
+            "UUID" => Value::Uuid(row.try_get(i).map_err(super::map_err)?),
+            "TIMESTAMPTZ" => Value::Timestamp(row.try_get(i).map_err(super::map_err)?),
+            "TIMESTAMP" => Value::DateTime(row.try_get(i).map_err(super::map_err)?),
+            "DATE" => Value::Date(row.try_get(i).map_err(super::map_err)?),
+            "JSON" | "JSONB" => Value::Json(
+                row.try_get::<sqlx::types::Json<serde_json::Value>, _>(i)
+                    .map_err(super::map_err)?
+                    .0,
+            ),
+            "NUMERIC" => Value::Decimal(row.try_get(i).map_err(super::map_err)?),
             "VOID" => Value::Null(ColumnType::Text),
             other => {
                 return Err(Error::Decode(DecodeError {

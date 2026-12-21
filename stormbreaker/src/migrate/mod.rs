@@ -41,6 +41,7 @@ pub enum Object {
     Table,
     Column,
     Index,
+    ForeignKey,
 }
 
 /// What a step does.
@@ -56,6 +57,8 @@ pub enum ChangeKind {
     RebuildTable,
     CreateIndex,
     DropIndex,
+    AddForeignKey,
+    DropForeignKey,
 }
 
 /// One step of a plan.

@@ -21,8 +21,10 @@ A compile-time ORM for Rust — a port of [storm](https://github.com/gsoultan/st
 
 ## Status
 
-**Phase 1 of the port: the core.** PostgreSQL and SQLite at run time, with
-migrations; MySQL SQL and DDL rendering. See [docs/PORT-PLAN.md](docs/PORT-PLAN.md)
+**Phases 1 and 2 of the port.** PostgreSQL and SQLite at run time, with
+guarded migrations; MySQL SQL and DDL rendering. Upsert, bulk insert, soft
+delete, row locking, foreign keys, statement and lifecycle hooks, and uuid,
+time, json and decimal columns. See [docs/PORT-PLAN.md](docs/PORT-PLAN.md)
 for what is ported, what is next, and how storm's design maps to Rust.
 
 ## Example
@@ -72,6 +74,42 @@ async fn main() -> stormbreaker::Result<()> {
     Ok(())
 }
 ```
+
+### Writes, soft delete and hooks
+
+```rust
+use stormbreaker::{Hooks, OnConflict};
+
+#[derive(Model)]
+#[storm(table = "posts", hooks)]
+struct Post {
+    #[storm(primary_key, auto_increment)]
+    id: i64,
+    #[storm(references = "users(id)", on_delete = "cascade", index)]
+    user_id: i64,
+    #[storm(unique)]
+    slug: String,
+    #[storm(soft_delete)] // delete() marks; reads leave deleted rows out
+    deleted_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl Hooks for Post {
+    async fn before_create<E: Executor + ?Sized>(&mut self, _db: &E) -> stormbreaker::Result<()> {
+        self.slug = self.slug.to_lowercase();
+        Ok(())
+    }
+}
+
+// Insert, or update the title of the live post with this slug.
+post.upsert(&db, OnConflict::columns([Post::SLUG.any()]).update_all()).await?;
+
+// A queue worker's claim.
+let tx = db.begin().await?;
+let jobs = Job::query().filter(Job::STATE.eq("ready")).limit(10).for_update().skip_locked().all(&tx).await?;
+```
+
+Wrap any database in `hooks::Hooked` to see (or refuse) every statement it
+sends, for logging, tracing and metrics.
 
 ### Migrations
 

@@ -11,11 +11,15 @@ authors.workspace = true
 [features]
 default = ["sqlite"]
 sqlite = ["sqlx/sqlite"]
-postgres = ["sqlx/postgres"]
+postgres = ["sqlx/postgres", "sqlx/rust_decimal"]
 
 [dependencies]
 stormbreaker-macros = { path = "../stormbreaker-macros", version = "0.1.0" }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "uuid", "chrono", "json"] }
+uuid = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+serde_json = "1"
+rust_decimal = { version = "1", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["sync"] }
 
 [dev-dependencies]

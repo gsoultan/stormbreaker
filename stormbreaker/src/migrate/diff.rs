@@ -3,9 +3,9 @@
 
 use super::{Change, ChangeKind, Object, Plan};
 use crate::dialect::Dialect;
-use crate::schema::{Column, ColumnType, Index, Table};
+use crate::schema::{normalize_predicate, Column, ColumnType, Index, Table};
 
-const FIXED: [ColumnType; 8] = [
+const FIXED: [ColumnType; 14] = [
     ColumnType::Bool,
     ColumnType::SmallInt,
     ColumnType::Int,
@@ -14,6 +14,12 @@ const FIXED: [ColumnType; 8] = [
     ColumnType::Double,
     ColumnType::Text,
     ColumnType::Bytes,
+    ColumnType::Uuid,
+    ColumnType::Timestamp,
+    ColumnType::DateTime,
+    ColumnType::Date,
+    ColumnType::Json,
+    ColumnType::Decimal,
 ];
 
 /// Maps a normalised type name back to the logical type, where one matches.
@@ -83,41 +89,68 @@ fn column_loss<D: Dialect>(table: &str, have: &Column, want: &Column) -> Vec<Str
     why
 }
 
+/// Orders tables so that each comes after the tables its foreign keys
+/// reference (among `tables`); a cycle keeps declaration order.
+fn by_dependency(tables: Vec<&Table>) -> Vec<&Table> {
+    let mut out: Vec<&Table> = Vec::new();
+    let mut left = tables;
+    while !left.is_empty() {
+        let ready = left.iter().position(|t| {
+            t.foreign_keys
+                .iter()
+                .all(|f| f.ref_table == t.name || !left.iter().any(|o| o.name == f.ref_table))
+        });
+        out.push(left.remove(ready.unwrap_or(0)));
+    }
+    out
+}
+
+fn same_index(a: &Index, b: &Index) -> bool {
+    a.columns == b.columns
+        && a.unique == b.unique
+        && a.predicate.as_deref().map(normalize_predicate) == b.predicate.as_deref().map(normalize_predicate)
+}
+
 /// Computes the steps that take `have` to `want`. Tables in `have` that no
 /// model declares are dropped unless `declared_only`.
+///
+/// New tables come first, in foreign-key order, so a key added to an
+/// existing table can reference them; dropped tables come last, dependents
+/// before what they reference.
 pub fn diff<D: Dialect>(want: &[Table], have: &[Table], declared_only: bool) -> Plan {
     let want: Vec<Table> = want.iter().map(render::<D>).collect();
     let mut changes = Vec::new();
-    let mut created = Vec::new();
 
-    for w in &want {
-        match have.iter().find(|h| h.name == w.name) {
-            Some(h) => changes.extend(alter_table::<D>(w, h, have)),
-            None => {
-                let cols: Vec<_> = w.columns.iter().flat_map(typed).collect();
-                created.push(change(
-                    ChangeKind::CreateTable,
-                    Object::Table,
-                    &w.name,
-                    &w.name,
-                    vec![D::create_table(&w.name, &cols)],
-                ));
-                for i in &w.indexes {
-                    created.push(change(
-                        ChangeKind::CreateIndex,
-                        Object::Index,
-                        &w.name,
-                        &i.name,
-                        vec![D::create_index(&w.name, i)],
-                    ));
-                }
-            }
+    let new: Vec<&Table> = want.iter().filter(|w| !have.iter().any(|h| h.name == w.name)).collect();
+    for w in by_dependency(new) {
+        let cols: Vec<_> = w.columns.iter().flat_map(typed).collect();
+        changes.push(change(
+            ChangeKind::CreateTable,
+            Object::Table,
+            &w.name,
+            &w.name,
+            vec![D::create_table(&w.name, &cols, &w.foreign_keys)],
+        ));
+        for i in &w.indexes {
+            changes.push(change(
+                ChangeKind::CreateIndex,
+                Object::Index,
+                &w.name,
+                &i.name,
+                vec![D::create_index(&w.name, i)],
+            ));
         }
     }
-    changes.extend(created);
+
+    for w in &want {
+        if let Some(h) = have.iter().find(|h| h.name == w.name) {
+            changes.extend(alter_table::<D>(w, h, have));
+        }
+    }
 
     if !declared_only {
-        for h in have.iter().filter(|h| !want.iter().any(|w| w.name == h.name)) {
+        let gone: Vec<&Table> = have.iter().filter(|h| !want.iter().any(|w| w.name == h.name)).collect();
+        for h in by_dependency(gone).into_iter().rev() {
             changes.push(destructive(
                 change(
                     ChangeKind::DropTable,
@@ -249,6 +282,54 @@ fn alter_table<D: Dialect>(w: &Table, h: &Table, all: &[Table]) -> Vec<Change> {
         }
     };
 
+    // Foreign keys, matched by what they constrain: SQLite records no names.
+    let mut drop_fk = Vec::new();
+    let mut add_fk = Vec::new();
+    for hf in h
+        .foreign_keys
+        .iter()
+        .filter(|hf| !w.foreign_keys.iter().any(|wf| wf.same_as(hf)))
+    {
+        let why = format!(
+            "drops the foreign key {t}({}) -> {}; it stops being enforced",
+            hf.columns.join(", "),
+            hf.ref_table
+        );
+        match (&hf.name, D::REBUILD_TO_ALTER) {
+            (Some(name), false) => drop_fk.push(destructive(
+                change(
+                    ChangeKind::DropForeignKey,
+                    Object::ForeignKey,
+                    t,
+                    name,
+                    vec![D::drop_foreign_key(t, name)],
+                ),
+                why,
+            )),
+            _ => {
+                rebuild_for.push("drops a foreign key".into());
+                rebuild_loses.push(why);
+            }
+        }
+    }
+    for wf in w
+        .foreign_keys
+        .iter()
+        .filter(|wf| !h.foreign_keys.iter().any(|hf| hf.same_as(wf)))
+    {
+        if D::REBUILD_TO_ALTER {
+            rebuild_for.push("adds a foreign key".into());
+            continue;
+        }
+        add_fk.push(change(
+            ChangeKind::AddForeignKey,
+            Object::ForeignKey,
+            t,
+            wf.name.as_deref().unwrap_or(t),
+            vec![D::add_foreign_key(t, wf)],
+        ));
+    }
+
     if !rebuild_for.is_empty() {
         // The rebuild drops the old table and with it every index, so the
         // index steps are part of it rather than beside it.
@@ -267,13 +348,7 @@ fn alter_table<D: Dialect>(w: &Table, h: &Table, all: &[Table]) -> Vec<Change> {
                 ));
             }
         }
-        let c = change(
-            ChangeKind::RebuildTable,
-            Object::Table,
-            t,
-            t,
-            rebuild::<D>(w, h, &rebuild_for),
-        );
+        let c = change(ChangeKind::RebuildTable, Object::Table, t, t, rebuild::<D>(w, h));
         let mut out = c;
         if !rebuild_loses.is_empty() {
             out = destructive(out, rebuild_loses.join("; "));
@@ -283,7 +358,7 @@ fn alter_table<D: Dialect>(w: &Table, h: &Table, all: &[Table]) -> Vec<Change> {
 
     for hi in &h.indexes {
         match w.indexes.iter().find(|wi| wi.name == hi.name) {
-            Some(wi) if wi.columns == hi.columns && wi.unique == hi.unique => {}
+            Some(wi) if same_index(wi, hi) => {}
             Some(wi) => {
                 drop_idx.push(destructive(
                     change(
@@ -332,24 +407,26 @@ fn alter_table<D: Dialect>(w: &Table, h: &Table, all: &[Table]) -> Vec<Change> {
         ));
     }
 
-    // Indexes go before the columns they cover, and come back after.
-    let mut out = drop_idx;
+    // Indexes and keys go before the columns they cover, and come back after.
+    let mut out = drop_fk;
+    out.extend(drop_idx);
     out.extend(renames);
     out.extend(adds);
     out.extend(alters);
     out.extend(drops);
     out.extend(create_idx);
+    out.extend(add_fk);
     out
 }
 
 /// SQLite's rebuild: a new table with the model's shape, the rows copied
 /// across, the old table dropped and the new one renamed into its place, the
 /// indexes recreated. All inside the migration's transaction.
-fn rebuild<D: Dialect>(w: &Table, h: &Table, _why: &[String]) -> Vec<String> {
+fn rebuild<D: Dialect>(w: &Table, h: &Table) -> Vec<String> {
     let t = &w.name;
     let tmp = format!("_stormbreaker_new_{t}");
     let cols: Vec<_> = w.columns.iter().flat_map(typed).collect();
-    let mut out = vec![D::create_table(&tmp, &cols)];
+    let mut out = vec![D::create_table(&tmp, &cols, &w.foreign_keys)];
 
     let mut into = String::new();
     let mut from = String::new();
@@ -447,6 +524,7 @@ mod tests {
             name: "users_email_key".into(),
             columns: vec!["email".into()],
             unique: true,
+            predicate: None,
         });
         let plan = diff::<Postgres>(&[w], &[], false);
         assert_eq!(plan.changes.len(), 2);
@@ -573,6 +651,7 @@ mod tests {
             name: "t_x_idx".into(),
             columns: vec!["x".into()],
             unique: false,
+            predicate: None,
         });
         let plan = diff::<Postgres>(
             &[table("t", vec![pk(), col("x", ColumnType::Text, true)])],
@@ -582,5 +661,65 @@ mod tests {
         assert_eq!(plan.changes[0].kind, ChangeKind::DropIndex);
         assert!(plan.changes[0].destructive);
         assert_eq!(plan.changes[0].object, Object::Index);
+    }
+
+    fn fk(cols: &str, table: &str) -> crate::schema::ForeignKey {
+        crate::schema::ForeignKey {
+            name: None,
+            columns: vec![cols.into()],
+            ref_table: table.into(),
+            ref_columns: vec!["id".into()],
+            on_delete: "CASCADE".into(),
+        }
+    }
+
+    #[test]
+    fn new_tables_are_created_parents_first_and_dropped_children_first() {
+        let mut post = table("posts", vec![pk(), col("user_id", ColumnType::BigInt, false)]);
+        post.foreign_keys.push(fk("user_id", "users"));
+        let user = table("users", vec![pk()]);
+        let plan = diff::<Postgres>(&[post.clone(), user.clone()], &[], false);
+        let order: Vec<_> = plan.changes.iter().map(|c| c.table.as_str()).collect();
+        assert_eq!(order, ["users", "posts"]);
+        assert!(plan.changes[1].statements[0].contains(
+            "CONSTRAINT \"posts_user_id_fkey\" FOREIGN KEY (\"user_id\") REFERENCES \"users\" (\"id\") ON DELETE CASCADE"
+        ), "{}", plan.sql());
+
+        let plan = diff::<Postgres>(&[], &[live::<Postgres>(user), live::<Postgres>(post)], false);
+        let order: Vec<_> = plan.changes.iter().map(|c| c.table.as_str()).collect();
+        assert_eq!(order, ["posts", "users"]);
+    }
+
+    #[test]
+    fn dropping_a_foreign_key_is_destructive() {
+        let mut have = live::<Postgres>(table("posts", vec![pk(), col("user_id", ColumnType::BigInt, false)]));
+        let mut k = fk("user_id", "users");
+        k.name = Some("posts_user_id_fkey".into());
+        have.foreign_keys.push(k);
+        let plan = diff::<Postgres>(
+            &[table("posts", vec![pk(), col("user_id", ColumnType::BigInt, false)])],
+            &[have],
+            true,
+        );
+        assert_eq!(plan.changes.len(), 1);
+        assert_eq!(plan.changes[0].kind, ChangeKind::DropForeignKey);
+        assert!(plan.changes[0].destructive);
+    }
+
+    #[test]
+    fn partial_index_predicates_compare_as_the_catalogue_writes_them() {
+        let ix = |p: &str| Index {
+            name: "u".into(),
+            columns: vec!["e".into()],
+            unique: true,
+            predicate: Some(p.into()),
+        };
+        let mut w = table("t", vec![pk(), col("e", ColumnType::Text, false)]);
+        w.indexes.push(ix("deleted_at IS NULL"));
+        let mut have = live::<Postgres>(w.clone());
+        have.indexes = vec![ix("(\"deleted_at\" IS NULL)")];
+        assert!(diff::<Postgres>(&[w.clone()], &[have.clone()], false).is_empty());
+        have.indexes = vec![ix("(deleted_at IS NOT NULL)")];
+        assert!(!diff::<Postgres>(&[w], &[have], false).is_empty());
     }
 }
