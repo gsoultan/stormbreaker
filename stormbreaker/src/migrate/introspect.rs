@@ -89,7 +89,10 @@ impl Introspect for Sqlite {
                     });
                 }
                 let idx = db
-                    .query("SELECT name, \"unique\", origin FROM pragma_index_list(?1)", &arg)
+                    .query(
+                        "SELECT name, \"unique\", origin, partial FROM pragma_index_list(?1)",
+                        &arg,
+                    )
                     .await?;
                 let mut indexes = Vec::new();
                 for i in idx {
@@ -98,6 +101,7 @@ impl Introspect for Sqlite {
                     let iname = text(next()?)?;
                     let unique = int(next()?)? != 0;
                     let origin = text(next()?)?;
+                    let partial = int(next()?)? != 0;
                     if origin != "c" {
                         // "pk" and "u" are the implicit indexes of PRIMARY KEY
                         // and UNIQUE constraints, which the column carries.
@@ -119,16 +123,39 @@ impl Introspect for Sqlite {
                             )
                         })
                         .collect::<Result<Vec<_>>>()?;
+                    let predicate = if partial {
+                        // SQLite keeps no parsed predicate; read it back from
+                        // the statement that created the index.
+                        let sql = db
+                            .query(
+                                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                                &[Value::Text(iname.clone())],
+                            )
+                            .await?;
+                        let sql = sql
+                            .into_iter()
+                            .next()
+                            .and_then(|r| r.into_iter().next())
+                            .map(opt_text)
+                            .transpose()?
+                            .flatten()
+                            .unwrap_or_default();
+                        let upper = sql.to_ascii_uppercase();
+                        upper.rfind(" WHERE ").map(|at| sql[at + 7..].trim().to_string())
+                    } else {
+                        None
+                    };
                     indexes.push(Index {
                         name: iname,
                         columns,
                         unique,
+                        predicate,
                     });
                 }
                 indexes.sort_by(|a, b| a.name.cmp(&b.name));
                 let fks = db
                     .query(
-                        "SELECT id, \"from\", \"table\", \"to\" FROM pragma_foreign_key_list(?1) ORDER BY id, seq",
+                        "SELECT id, \"from\", \"table\", \"to\", on_delete FROM pragma_foreign_key_list(?1) ORDER BY id, seq",
                         &arg,
                     )
                     .await?;
@@ -140,6 +167,7 @@ impl Introspect for Sqlite {
                     let from = text(next()?)?;
                     let ref_table = text(next()?)?;
                     let to = opt_text(next()?)?.unwrap_or_default();
+                    let on_delete = text(next()?)?.to_ascii_uppercase();
                     match foreign_keys.iter_mut().find(|(i, _)| *i == id) {
                         Some((_, fk)) => {
                             fk.columns.push(from);
@@ -148,9 +176,11 @@ impl Introspect for Sqlite {
                         None => foreign_keys.push((
                             id,
                             ForeignKey {
+                                name: None,
                                 columns: vec![from],
                                 ref_table,
                                 ref_columns: vec![to],
+                                on_delete,
                             },
                         )),
                     }
@@ -254,7 +284,8 @@ impl Introspect for Postgres {
             }
             let idx = db
                 .query(
-                    "SELECT tc.relname::text, ic.relname::text, ix.indisunique, a.attname::text \
+                    "SELECT tc.relname::text, ic.relname::text, ix.indisunique, a.attname::text, \
+                            pg_get_expr(ix.indpred, ix.indrelid) \
                      FROM pg_index ix \
                      JOIN pg_class ic ON ic.oid = ix.indexrelid \
                      JOIN pg_class tc ON tc.oid = ix.indrelid \
@@ -276,6 +307,7 @@ impl Introspect for Postgres {
                 let iname = text(next()?)?;
                 let unique = bool::from_value(next()?)?;
                 let col = text(next()?)?;
+                let predicate = opt_text(next()?)?;
                 if let Some(t) = out.iter_mut().find(|t| t.name == table) {
                     match t.indexes.iter_mut().find(|i| i.name == iname) {
                         Some(i) => i.columns.push(col),
@@ -283,6 +315,56 @@ impl Introspect for Postgres {
                             name: iname,
                             columns: vec![col],
                             unique,
+                            predicate,
+                        }),
+                    }
+                }
+            }
+            let fks = db
+                .query(
+                    "SELECT c.conname::text, t.relname::text, rt.relname::text, a.attname::text, ra.attname::text, \
+                            CASE c.confdeltype WHEN 'c' THEN 'CASCADE' WHEN 'r' THEN 'RESTRICT' \
+                                 WHEN 'n' THEN 'SET NULL' WHEN 'd' THEN 'SET DEFAULT' ELSE 'NO ACTION' END \
+                     FROM pg_constraint c \
+                     JOIN pg_class t ON t.oid = c.conrelid \
+                     JOIN pg_class rt ON rt.oid = c.confrelid \
+                     JOIN pg_namespace n ON n.oid = t.relnamespace \
+                     CROSS JOIN LATERAL unnest(c.conkey, c.confkey) WITH ORDINALITY AS k(col, refcol, ord) \
+                     JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.col \
+                     JOIN pg_attribute ra ON ra.attrelid = c.confrelid AND ra.attnum = k.refcol \
+                     WHERE c.contype = 'f' AND n.nspname = current_schema() \
+                     ORDER BY 2, 1, k.ord",
+                    &[],
+                )
+                .await?;
+            for r in fks {
+                let mut it = r.into_iter();
+                let mut next = || {
+                    it.next()
+                        .ok_or_else(|| Error::Unsupported("short catalogue row".into()))
+                };
+                let name = text(next()?)?;
+                let table = text(next()?)?;
+                let ref_table = text(next()?)?;
+                let col = text(next()?)?;
+                let ref_col = text(next()?)?;
+                let on_delete = text(next()?)?;
+                if let Some(t) = out.iter_mut().find(|t| t.name == table) {
+                    match t
+                        .foreign_keys
+                        .iter_mut()
+                        .find(|f| f.name.as_deref() == Some(name.as_str()))
+                    {
+                        Some(f) => {
+                            f.columns.push(col);
+                            f.ref_columns.push(ref_col);
+                        }
+                        None => t.foreign_keys.push(ForeignKey {
+                            name: Some(name),
+                            columns: vec![col],
+                            ref_table,
+                            ref_columns: vec![ref_col],
+                            on_delete,
                         }),
                     }
                 }

@@ -42,14 +42,16 @@ Checked against storm `main` at `ad7b640` (caduceus v0.3.0).
 
 ### Phase 2 — writes and hooks
 
-- Hooks: statement hooks as an `Executor` decorator (`Before`/`After`), and lifecycle hooks (`before_create`, `after_create`, `before_update`, ...) that receive the caller's executor so they write in its transaction.
-- Dirty tracking: generated setters and a dirty mask, so `update` writes only changed columns.
-- Upsert (`ON CONFLICT` / `ON DUPLICATE KEY`), with every unique index as a conflict target; bulk insert.
-- Soft delete, with the partial unique index scoped to live rows and the predicate on every read path.
-- Row locking: `for_update`, `skip_locked`, `no_wait`, `for_share`.
-- Foreign keys in the model (single and composite), diffed and FK-ordered.
-- Defaults diffed; `CHECK` constraints.
-- More types behind features: `uuid`, `chrono`/`time`, `rust_decimal`, `serde_json` (jsonb), arrays.
+Checked against storm `main` at `ad7b640` (no storm commits landed between phases 1 and 2).
+
+- [x] Statement hooks: `hooks::Hooked` decorates any executor (database and its transactions) with `before`/`after` around every statement; `before` can refuse.
+- [x] Lifecycle hooks: `#[storm(hooks)]` + `impl Hooks`: `before_create`, `after_create`, `before_update`, `after_update`, `before_delete`, `after_delete`, `after_find`, each given the caller's executor so it writes in the caller's transaction.
+- [x] Upsert: `upsert(db, OnConflict::columns([...]).update([...]))`, do-nothing or update; the target must be a unique index (partial ones included, with their predicate repeated); `insert_many` with keys written back in order.
+- [x] Soft delete: `#[storm(soft_delete)]` on an `Option<DateTime<Utc>>`; every read leaves deleted rows out (`with_deleted`, `only_deleted` to see them), `delete` marks, `force_delete` removes, `restore` clears; unique indexes become partial, scoped to live rows.
+- [x] Row locking: `for_update`, `for_share`, `skip_locked`, `no_wait`; refused on SQLite, which has no row locks.
+- [x] Foreign keys: `#[storm(references = "t(c)", on_delete = "cascade")]` and composite `#[storm(foreign_key(...))]`; created in dependency order, diffed (dropping one is destructive), rebuilt on SQLite.
+- [x] Types: `uuid::Uuid`, `chrono::DateTime<Utc>`, `NaiveDateTime`, `NaiveDate`, `serde_json::Value` (jsonb), `rust_decimal::Decimal`.
+- [ ] Moved to phase 3: dirty tracking (generated setters and a dirty mask so `update` writes only changed columns), diffing column defaults, `CHECK` constraints, arrays.
 
 ### Phase 3 — reads beyond one table
 

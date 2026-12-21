@@ -32,18 +32,18 @@ fn select_per_dialect() {
         .order_by(User::ID.desc())
         .limit(10)
         .offset(20);
-    let (pg, args) = q.to_sql::<Postgres>();
+    let (pg, args) = q.to_sql::<Postgres>().unwrap();
     assert_eq!(
         pg,
         "SELECT \"id\", \"email\", \"name\", \"age\" FROM \"users\" WHERE ((\"email\" = $1 OR \"age\" > $2) AND \"name\" IS NOT NULL) ORDER BY \"id\" DESC LIMIT $3 OFFSET $4"
     );
     assert_eq!(args.len(), 4);
-    let (my, _) = q.to_sql::<MySql>();
+    let (my, _) = q.to_sql::<MySql>().unwrap();
     assert_eq!(
         my,
         "SELECT `id`, `email`, `name`, `age` FROM `users` WHERE ((`email` = ? OR `age` > ?) AND `name` IS NOT NULL) ORDER BY `id` DESC LIMIT ? OFFSET ?"
     );
-    let (lite, _) = User::query().offset(5).to_sql::<Sqlite>();
+    let (lite, _) = User::query().offset(5).to_sql::<Sqlite>().unwrap();
     assert_eq!(
         lite,
         "SELECT \"id\", \"email\", \"name\", \"age\" FROM \"users\" LIMIT -1 OFFSET ?1"
@@ -52,35 +52,41 @@ fn select_per_dialect() {
 
 #[test]
 fn equality_with_none_is_is_null() {
-    let (sql, args) = User::query().filter(User::NAME.eq(None)).to_sql::<Postgres>();
+    let (sql, args) = User::query().filter(User::NAME.eq(None)).to_sql::<Postgres>().unwrap();
     assert!(sql.ends_with("WHERE \"name\" IS NULL"), "{sql}");
     assert!(args.is_empty());
     let (sql, args) = User::query()
         .filter(User::NAME.eq(Some("x".to_string())))
-        .to_sql::<Postgres>();
+        .to_sql::<Postgres>()
+        .unwrap();
     assert!(sql.ends_with("WHERE \"name\" = $1"), "{sql}");
     assert_eq!(args.len(), 1);
 }
 
 #[test]
 fn in_lists_and_empty_lists() {
-    let (sql, args) = User::query().filter(User::ID.is_in([1i64, 2, 3])).to_sql::<Postgres>();
+    let (sql, args) = User::query()
+        .filter(User::ID.is_in([1i64, 2, 3]))
+        .to_sql::<Postgres>()
+        .unwrap();
     assert!(sql.ends_with("WHERE \"id\" IN ($1, $2, $3)"), "{sql}");
     assert_eq!(args.len(), 3);
     let (sql, _) = User::query()
         .filter(User::ID.is_in(Vec::<i64>::new()))
-        .to_sql::<Postgres>();
+        .to_sql::<Postgres>()
+        .unwrap();
     assert!(sql.ends_with("WHERE 1 = 0"), "{sql}");
     let (sql, _) = User::query()
         .filter(User::ID.not_in(Vec::<i64>::new()))
-        .to_sql::<Postgres>();
+        .to_sql::<Postgres>()
+        .unwrap();
     assert!(sql.ends_with("WHERE 1 = 1"), "{sql}");
 }
 
 #[test]
 fn values_are_bound_never_spliced() {
     let evil = "x'; DROP TABLE users; --";
-    let (sql, args) = User::query().filter(User::EMAIL.eq(evil)).to_sql::<Postgres>();
+    let (sql, args) = User::query().filter(User::EMAIL.eq(evil)).to_sql::<Postgres>().unwrap();
     assert!(!sql.contains("DROP"));
     assert_eq!(args, vec![stormbreaker::Value::Text(evil.into())]);
 }
@@ -94,13 +100,62 @@ fn one_shape_is_compiled_once() {
     }
     let before = stormbreaker::cache::compiled_shapes_of::<Shape>();
     for n in 0..100i64 {
-        let _ = Shape::query().filter(Shape::ID.eq(n)).to_sql::<Postgres>();
+        let _ = Shape::query().filter(Shape::ID.eq(n)).to_sql::<Postgres>().unwrap();
     }
     assert_eq!(stormbreaker::cache::compiled_shapes_of::<Shape>(), before + 1);
     // A different list length is a different statement text, so a new shape.
-    let _ = Shape::query().filter(Shape::ID.is_in([1i64, 2])).to_sql::<Postgres>();
+    let _ = Shape::query()
+        .filter(Shape::ID.is_in([1i64, 2]))
+        .to_sql::<Postgres>()
+        .unwrap();
     let _ = Shape::query()
         .filter(Shape::ID.is_in([1i64, 2, 3]))
-        .to_sql::<Postgres>();
+        .to_sql::<Postgres>()
+        .unwrap();
     assert_eq!(stormbreaker::cache::compiled_shapes_of::<Shape>(), before + 3);
+}
+
+#[derive(Model)]
+#[storm(table = "notes")]
+struct Note {
+    #[storm(primary_key, auto_increment)]
+    id: i64,
+    #[storm(unique)]
+    slug: String,
+    #[storm(soft_delete)]
+    deleted_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+#[test]
+fn soft_delete_reaches_every_read() {
+    let (sql, _) = Note::query().filter(Note::SLUG.eq("a")).to_sql::<Postgres>().unwrap();
+    assert!(
+        sql.ends_with("WHERE (\"slug\" = $1 AND \"deleted_at\" IS NULL)"),
+        "{sql}"
+    );
+    let (sql, _) = Note::query().with_deleted().to_sql::<Postgres>().unwrap();
+    assert!(!sql.contains("WHERE"), "{sql}");
+    let (sql, _) = Note::query().only_deleted().to_sql::<Postgres>().unwrap();
+    assert!(sql.ends_with("WHERE \"deleted_at\" IS NOT NULL"), "{sql}");
+    let t = Note::TABLE.to_table();
+    assert_eq!(
+        t.indexes[0].predicate.as_deref(),
+        Some("deleted_at IS NULL"),
+        "unique scoped to live rows"
+    );
+}
+
+#[test]
+fn locking_reads() {
+    let (sql, _) = User::query()
+        .filter(User::AGE.gt(1))
+        .limit(5)
+        .for_update()
+        .skip_locked()
+        .to_sql::<Postgres>()
+        .unwrap();
+    assert!(sql.ends_with("LIMIT $2 FOR UPDATE SKIP LOCKED"), "{sql}");
+    let (sql, _) = User::query().for_share().no_wait().to_sql::<MySql>().unwrap();
+    assert!(sql.ends_with("FOR SHARE NOWAIT"), "{sql}");
+    assert!(User::query().for_update().to_sql::<Sqlite>().is_err());
 }

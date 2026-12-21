@@ -45,6 +45,47 @@ struct FieldOpts {
     max_len: Option<u32>,
     default: Option<String>,
     renamed_from: Option<String>,
+    soft_delete: bool,
+    references: Option<(String, String)>,
+    on_delete: Option<String>,
+}
+
+struct ForeignKeyOpts {
+    name: Option<String>,
+    columns: Vec<String>,
+    ref_table: String,
+    ref_columns: Vec<String>,
+    on_delete: String,
+}
+
+/// Normalises an ON DELETE action, or says what is accepted.
+fn on_delete_action(s: &str, span: Span) -> syn::Result<String> {
+    let norm = s.trim().to_ascii_uppercase().replace('_', " ");
+    match norm.as_str() {
+        "CASCADE" | "RESTRICT" | "SET NULL" | "SET DEFAULT" | "NO ACTION" => Ok(norm),
+        _ => Err(Error::new(
+            span,
+            "on_delete must be cascade, restrict, set null, set default or no action",
+        )),
+    }
+}
+
+/// Parses `table(column)`.
+fn parse_reference(s: &str, span: Span) -> syn::Result<(String, String)> {
+    let err = || Error::new(span, "references must look like \"table(column)\"");
+    let (t, rest) = s.split_once('(').ok_or_else(err)?;
+    let c = rest.strip_suffix(')').ok_or_else(err)?;
+    if t.trim().is_empty() || c.trim().is_empty() {
+        return Err(err());
+    }
+    Ok((t.trim().to_string(), c.trim().to_string()))
+}
+
+fn string_list(input: syn::parse::ParseStream) -> syn::Result<Vec<String>> {
+    let content;
+    syn::parenthesized!(content in input);
+    let items = content.parse_terminated(|p| p.parse::<LitStr>(), syn::Token![,])?;
+    Ok(items.iter().map(|c| c.value()).collect())
 }
 
 struct IndexOpts {
@@ -76,10 +117,47 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
 
     let mut table = snake_case(&ident.to_string());
     let mut indexes: Vec<IndexOpts> = Vec::new();
+    let mut fks: Vec<ForeignKeyOpts> = Vec::new();
+    let mut hooks = false;
     for attr in input.attrs.iter().filter(|a| a.path().is_ident("storm")) {
         attr.parse_nested_meta(|m| {
             if m.path.is_ident("table") {
                 table = m.value()?.parse::<LitStr>()?.value();
+                Ok(())
+            } else if m.path.is_ident("hooks") {
+                hooks = true;
+                Ok(())
+            } else if m.path.is_ident("foreign_key") {
+                let mut fk = ForeignKeyOpts {
+                    name: None,
+                    columns: Vec::new(),
+                    ref_table: String::new(),
+                    ref_columns: Vec::new(),
+                    on_delete: "NO ACTION".into(),
+                };
+                m.parse_nested_meta(|fm| {
+                    if fm.path.is_ident("name") {
+                        fk.name = Some(fm.value()?.parse::<LitStr>()?.value());
+                    } else if fm.path.is_ident("columns") {
+                        fk.columns = string_list(fm.input)?;
+                    } else if fm.path.is_ident("references") {
+                        fk.ref_table = fm.value()?.parse::<LitStr>()?.value();
+                    } else if fm.path.is_ident("ref_columns") {
+                        fk.ref_columns = string_list(fm.input)?;
+                    } else if fm.path.is_ident("on_delete") {
+                        let v = fm.value()?.parse::<LitStr>()?;
+                        fk.on_delete = on_delete_action(&v.value(), v.span())?;
+                    } else {
+                        return Err(fm.error("expected name, columns(...), references, ref_columns(...) or on_delete"));
+                    }
+                    Ok(())
+                })?;
+                if fk.columns.is_empty() || fk.ref_table.is_empty() || fk.columns.len() != fk.ref_columns.len() {
+                    return Err(m.error(
+                        "a foreign_key needs columns(...), references = \"table\" and as many ref_columns(...)",
+                    ));
+                }
+                fks.push(fk);
                 Ok(())
             } else if m.path.is_ident("index") {
                 let mut ix = IndexOpts {
@@ -93,10 +171,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                     } else if im.path.is_ident("unique") {
                         ix.unique = true;
                     } else if im.path.is_ident("columns") {
-                        let content;
-                        syn::parenthesized!(content in im.input);
-                        let cols = content.parse_terminated(|p| p.parse::<LitStr>(), syn::Token![,])?;
-                        ix.columns = cols.iter().map(|c| c.value()).collect();
+                        ix.columns = string_list(im.input)?;
                     } else {
                         return Err(im.error("expected name, columns(...) or unique"));
                     }
@@ -108,7 +183,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 indexes.push(ix);
                 Ok(())
             } else {
-                Err(m.error("expected table = \"...\" or index(...)"))
+                Err(m.error("expected table = \"...\", hooks, index(...) or foreign_key(...)"))
             }
         })?;
     }
@@ -129,6 +204,8 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     let mut index = 0usize;
     let mut pk_count = 0;
     let mut column_names: Vec<String> = Vec::new();
+    let mut soft_delete_count = 0;
+    let mut checks = Vec::new();
 
     for f in fields {
         let fident = f.ident.as_ref().expect("named field");
@@ -155,9 +232,18 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                     o.default = Some(m.value()?.parse::<LitStr>()?.value());
                 } else if p.is_ident("renamed_from") {
                     o.renamed_from = Some(m.value()?.parse::<LitStr>()?.value());
+                } else if p.is_ident("soft_delete") {
+                    o.soft_delete = true;
+                } else if p.is_ident("references") {
+                    let v = m.value()?.parse::<LitStr>()?;
+                    o.references = Some(parse_reference(&v.value(), v.span())?);
+                } else if p.is_ident("on_delete") {
+                    let v = m.value()?.parse::<LitStr>()?;
+                    o.on_delete = Some(on_delete_action(&v.value(), v.span())?);
                 } else {
                     return Err(m.error(
-                        "expected column, primary_key, auto_increment, unique, index, skip, max_len, default or renamed_from",
+                        "expected column, primary_key, auto_increment, unique, index, skip, max_len, default, \
+                         renamed_from, soft_delete, references or on_delete",
                     ));
                 }
                 Ok(())
@@ -178,6 +264,28 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             return Err(Error::new(fident.span(), format!("column {name} is declared twice")));
         }
         column_names.push(name.clone());
+        if o.on_delete.is_some() && o.references.is_none() {
+            return Err(Error::new(
+                fident.span(),
+                "on_delete needs references = \"table(column)\"",
+            ));
+        }
+        if let Some((rt, rc)) = &o.references {
+            fks.push(ForeignKeyOpts {
+                name: None,
+                columns: vec![name.clone()],
+                ref_table: rt.clone(),
+                ref_columns: vec![rc.clone()],
+                on_delete: o.on_delete.clone().unwrap_or_else(|| "NO ACTION".into()),
+            });
+        }
+        if o.soft_delete {
+            soft_delete_count += 1;
+            let msg = format!("soft_delete column {name} must be an Option, so live rows can hold NULL");
+            checks.push(quote! {
+                const _: () = ::core::assert!(<#ty as ::stormbreaker::SqlType>::NULLABLE, #msg);
+            });
+        }
 
         let col_ty = match o.max_len {
             Some(n) => quote! { ::stormbreaker::schema::ColumnType::Varchar(#n) },
@@ -187,7 +295,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             Some(v) => quote! { ::core::option::Option::Some(#v) },
             None => quote! { ::core::option::Option::None },
         };
-        let (pk, ai, uq, ix) = (o.primary_key, o.auto_increment, o.unique, o.index);
+        let (pk, ai, uq, ix, sd) = (o.primary_key, o.auto_increment, o.unique, o.index, o.soft_delete);
         let default = opt(&o.default);
         let renamed = opt(&o.renamed_from);
         col_defs.push(quote! {
@@ -201,6 +309,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 indexed: #ix,
                 default: #default,
                 renamed_from: #renamed,
+                soft_delete: #sd,
             }
         });
         let const_ident = format_ident!("{}", fident.to_string().to_uppercase(), span = fident.span());
@@ -221,6 +330,9 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
         index += 1;
     }
 
+    if soft_delete_count > 1 {
+        return Err(Error::new(ident.span(), "one soft_delete column per model"));
+    }
     if pk_count > 1 {
         return Err(Error::new(
             ident.span(),
@@ -241,6 +353,62 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
         let (n, cols, u) = (&ix.name, &ix.columns, ix.unique);
         quote! { ::stormbreaker::schema::IndexDef { name: #n, columns: &[#(#cols),*], unique: #u } }
     });
+    for fk in &fks {
+        for c in &fk.columns {
+            if !column_names.contains(c) {
+                return Err(Error::new(
+                    Span::call_site(),
+                    format!("foreign_key names unknown column {c}"),
+                ));
+            }
+        }
+    }
+    let fk_defs = fks.iter().map(|f| {
+        let name = f
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("{table}_{}_fkey", f.columns.join("_")));
+        let (cols, rt, rcols, od) = (&f.columns, &f.ref_table, &f.ref_columns, &f.on_delete);
+        quote! {
+            ::stormbreaker::schema::ForeignKeyDef {
+                name: #name,
+                columns: &[#(#cols),*],
+                ref_table: #rt,
+                ref_columns: &[#(#rcols),*],
+                on_delete: #od,
+            }
+        }
+    });
+    let hook_fns = if hooks {
+        let fwd = |name: &str, mutable: bool| {
+            let inner = format_ident!("__{}", name);
+            let outer = format_ident!("{}", name);
+            let recv = if mutable {
+                quote!(&'a mut self)
+            } else {
+                quote!(&'a self)
+            };
+            quote! {
+                fn #inner<'a, E: ::stormbreaker::Executor + ?::core::marker::Sized>(#recv, db: &'a E)
+                    -> impl ::core::future::Future<Output = ::stormbreaker::Result<()>> + ::core::marker::Send + 'a
+                {
+                    <Self as ::stormbreaker::Hooks>::#outer(self, db)
+                }
+            }
+        };
+        let fns = [
+            fwd("before_create", true),
+            fwd("after_create", true),
+            fwd("before_update", true),
+            fwd("after_update", true),
+            fwd("before_delete", false),
+            fwd("after_delete", false),
+            fwd("after_find", true),
+        ];
+        quote! { #(#fns)* }
+    } else {
+        quote! {}
+    };
     let set_key = set_key.unwrap_or_else(|| quote! { let _ = value; ::core::result::Result::Ok(()) });
 
     Ok(quote! {
@@ -249,6 +417,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 name: #table,
                 columns: &[#(#col_defs),*],
                 indexes: &[#(#index_defs),*],
+                foreign_keys: &[#(#fk_defs),*],
             };
 
             fn from_row(row: ::stormbreaker::Row) -> ::stormbreaker::Result<Self> {
@@ -263,7 +432,11 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             fn set_generated_key(&mut self, value: ::stormbreaker::Value) -> ::stormbreaker::Result<()> {
                 #set_key
             }
+
+            #hook_fns
         }
+
+        #(#checks)*
 
         impl #ident {
             #(#col_consts)*

@@ -71,6 +71,15 @@ impl<M, T> Col<M, T> {
         }
     }
 
+    /// The column with its Rust type erased, for lists of columns of one
+    /// model: an upsert's conflict target and its updated columns.
+    pub fn any(self) -> AnyCol<M> {
+        AnyCol {
+            index: self.index,
+            _m: PhantomData,
+        }
+    }
+
     pub fn is_null(self) -> Pred<M> {
         Pred::new(Expr::Null {
             col: self.index,
@@ -379,6 +388,20 @@ impl<M> Clone for Order<M> {
 }
 impl<M> Copy for Order<M> {}
 
+/// A column of model `M` of any type. See [`Col::any`].
+#[derive(Debug)]
+pub struct AnyCol<M> {
+    pub(crate) index: usize,
+    _m: PhantomData<fn() -> M>,
+}
+
+impl<M> Clone for AnyCol<M> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+impl<M> Copy for AnyCol<M> {}
+
 /// A `SET column = value` term.
 #[derive(Debug)]
 pub struct Assign<M> {
@@ -387,21 +410,58 @@ pub struct Assign<M> {
     _m: PhantomData<fn() -> M>,
 }
 
-#[derive(Hash, Clone, Copy)]
+/// How a locking read waits for rows another transaction holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LockWait {
+    /// Wait for the lock.
+    Wait,
+    /// Leave out locked rows: a queue worker's claim.
+    SkipLocked,
+    /// Fail at once if any row is locked.
+    NoWait,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Lock {
+    share: bool,
+    wait: LockWait,
+}
+
+/// Which rows of a soft-delete table a query sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+enum Deleted {
+    #[default]
+    Exclude,
+    Include,
+    Only,
+}
+
+#[derive(Hash, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Select,
     Count,
     Delete,
     Update,
+    /// Sets the soft-delete marker.
+    SoftDelete,
+    /// Clears it.
+    Restore,
 }
 
 /// A query over one model's table. Start one with [`Model::query`].
+///
+/// On a model with a `#[storm(soft_delete)]` column, every query leaves out
+/// deleted rows unless it says [`Select::with_deleted`] or
+/// [`Select::only_deleted`], and [`Select::delete`] marks rows deleted
+/// rather than removing them.
 #[derive(Debug)]
 pub struct Select<M> {
     filter: Option<Expr>,
     order: Vec<(usize, bool)>,
     limit: Option<u64>,
     offset: Option<u64>,
+    lock: Option<Lock>,
+    deleted: Deleted,
     _m: PhantomData<fn() -> M>,
 }
 
@@ -412,6 +472,8 @@ impl<M> Clone for Select<M> {
             order: self.order.clone(),
             limit: self.limit,
             offset: self.offset,
+            lock: self.lock,
+            deleted: self.deleted,
             _m: PhantomData,
         }
     }
@@ -424,6 +486,8 @@ impl<M> Default for Select<M> {
             order: Vec::new(),
             limit: None,
             offset: None,
+            lock: None,
+            deleted: Deleted::Exclude,
             _m: PhantomData,
         }
     }
@@ -436,14 +500,7 @@ impl<M: Model> Select<M> {
 
     /// Adds a condition. Several calls are ANDed.
     pub fn filter(mut self, p: Pred<M>) -> Self {
-        self.filter = Some(match self.filter.take() {
-            None => p.expr,
-            Some(Expr::And(mut xs)) => {
-                xs.push(p.expr);
-                Expr::And(xs)
-            }
-            Some(e) => Expr::And(vec![e, p.expr]),
-        });
+        self.filter = Some(and(self.filter.take(), p.expr));
         self
     }
 
@@ -462,11 +519,73 @@ impl<M: Model> Select<M> {
         self
     }
 
+    /// `FOR UPDATE`: lock the rows read until the transaction ends.
+    pub fn for_update(mut self) -> Self {
+        self.lock = Some(Lock {
+            share: false,
+            wait: LockWait::Wait,
+        });
+        self
+    }
+
+    /// `FOR SHARE`: block writers, not other readers.
+    pub fn for_share(mut self) -> Self {
+        self.lock = Some(Lock {
+            share: true,
+            wait: LockWait::Wait,
+        });
+        self
+    }
+
+    /// With a lock: leave out rows another transaction holds (`SKIP LOCKED`).
+    /// Without one, locks `FOR UPDATE` first.
+    pub fn skip_locked(mut self) -> Self {
+        let share = self.lock.is_some_and(|l| l.share);
+        self.lock = Some(Lock {
+            share,
+            wait: LockWait::SkipLocked,
+        });
+        self
+    }
+
+    /// With a lock: fail rather than wait (`NOWAIT`). Without one, locks
+    /// `FOR UPDATE` first.
+    pub fn no_wait(mut self) -> Self {
+        let share = self.lock.is_some_and(|l| l.share);
+        self.lock = Some(Lock {
+            share,
+            wait: LockWait::NoWait,
+        });
+        self
+    }
+
+    /// Includes soft-deleted rows.
+    pub fn with_deleted(mut self) -> Self {
+        self.deleted = Deleted::Include;
+        self
+    }
+
+    /// Only soft-deleted rows.
+    pub fn only_deleted(mut self) -> Self {
+        self.deleted = Deleted::Only;
+        self
+    }
+
+    /// The filter with the soft-delete predicate folded in.
+    fn effective_filter(&self) -> Option<Expr> {
+        let marker = M::TABLE.columns.iter().position(|c| c.soft_delete);
+        match (marker, self.deleted) {
+            (Some(col), Deleted::Exclude) => Some(and(self.filter.clone(), Expr::Null { col, negated: false })),
+            (Some(col), Deleted::Only) => Some(and(self.filter.clone(), Expr::Null { col, negated: true })),
+            _ => self.filter.clone(),
+        }
+    }
+
     fn shape(&self, kind: Kind, assigns: &[Assign<M>]) -> u64 {
         let mut h = DefaultHasher::new();
         "select".hash(&mut h);
         kind.hash(&mut h);
-        match &self.filter {
+        match &self.effective_filter() {
             Some(e) => {
                 true.hash(&mut h);
                 e.shape(&mut h);
@@ -477,6 +596,7 @@ impl<M: Model> Select<M> {
             self.order.hash(&mut h);
             self.limit.is_some().hash(&mut h);
             self.offset.is_some().hash(&mut h);
+            self.lock.hash(&mut h);
         }
         for a in assigns {
             a.col.hash(&mut h);
@@ -503,6 +623,18 @@ impl<M: Model> Select<M> {
                 s.push_str("DELETE FROM ");
                 D::quote(&mut s, t.name);
             }
+            Kind::SoftDelete | Kind::Restore => {
+                let marker = t.soft_delete().map(|c| c.name).unwrap_or_default();
+                s.push_str("UPDATE ");
+                D::quote(&mut s, t.name);
+                s.push_str(" SET ");
+                D::quote(&mut s, marker);
+                s.push_str(if kind == Kind::SoftDelete {
+                    " = CURRENT_TIMESTAMP"
+                } else {
+                    " = NULL"
+                });
+            }
             Kind::Update => {
                 s.push_str("UPDATE ");
                 D::quote(&mut s, t.name);
@@ -518,7 +650,7 @@ impl<M: Model> Select<M> {
                 }
             }
         }
-        if let Some(e) = &self.filter {
+        if let Some(e) = &self.effective_filter() {
             s.push_str(" WHERE ");
             e.render::<D>(t, &mut s, &mut n);
         }
@@ -543,13 +675,16 @@ impl<M: Model> Select<M> {
                 n += 1;
                 D::placeholder(&mut s, n);
             }
+            if let Some(l) = self.lock {
+                D::lock_clause(&mut s, l.share, l.wait);
+            }
         }
         s
     }
 
     fn args(&self, kind: Kind, assigns: &[Assign<M>]) -> Vec<Value> {
         let mut out: Vec<Value> = assigns.iter().map(|a| a.value.clone()).collect();
-        if let Some(e) = &self.filter {
+        if let Some(e) = &self.effective_filter() {
             e.bind(&mut out);
         }
         if matches!(kind, Kind::Select) {
@@ -564,21 +699,33 @@ impl<M: Model> Select<M> {
         out
     }
 
-    fn build<D: Dialect>(&self, kind: Kind, assigns: &[Assign<M>]) -> (std::sync::Arc<str>, Vec<Value>) {
+    fn build<D: Dialect>(&self, kind: Kind, assigns: &[Assign<M>]) -> Result<(std::sync::Arc<str>, Vec<Value>)> {
+        if self.lock.is_some() && kind == Kind::Select && !D::ROW_LOCKS {
+            return Err(Error::Unsupported(format!("row locks on {}", D::NAME)));
+        }
         let sql = cache::sql_for::<M, D>(self.shape(kind, assigns), || self.render::<D>(kind, assigns));
-        (sql, self.args(kind, assigns))
+        Ok((sql, self.args(kind, assigns)))
     }
 
     /// The SELECT statement and its arguments, for dialect `D`.
-    pub fn to_sql<D: Dialect>(&self) -> (String, Vec<Value>) {
-        let (s, a) = self.build::<D>(Kind::Select, &[]);
-        (s.to_string(), a)
+    pub fn to_sql<D: Dialect>(&self) -> Result<(String, Vec<Value>)> {
+        let (s, a) = self.build::<D>(Kind::Select, &[])?;
+        Ok((s.to_string(), a))
     }
 
-    /// Every matching row.
+    /// Every matching row. Runs the model's `after_find` hook on each.
     pub async fn all<E: Executor + ?Sized>(&self, db: &E) -> Result<Vec<M>> {
-        let (sql, args) = self.build::<E::Dialect>(Kind::Select, &[]);
-        db.query(&sql, &args).await?.into_iter().map(M::from_row).collect()
+        let (sql, args) = self.build::<E::Dialect>(Kind::Select, &[])?;
+        let mut out = db
+            .query(&sql, &args)
+            .await?
+            .into_iter()
+            .map(M::from_row)
+            .collect::<Result<Vec<M>>>()?;
+        for m in &mut out {
+            m.__after_find(db).await?;
+        }
+        Ok(out)
     }
 
     /// The first matching row, if any. Applies `LIMIT 1`.
@@ -592,7 +739,7 @@ impl<M: Model> Select<M> {
 
     /// How many rows match.
     pub async fn count<E: Executor + ?Sized>(&self, db: &E) -> Result<i64> {
-        let (sql, args) = self.build::<E::Dialect>(Kind::Count, &[]);
+        let (sql, args) = self.build::<E::Dialect>(Kind::Count, &[])?;
         let rows = db.query(&sql, &args).await?;
         let v = rows
             .into_iter()
@@ -604,11 +751,18 @@ impl<M: Model> Select<M> {
 
     /// Whether any row matches.
     pub async fn exists<E: Executor + ?Sized>(&self, db: &E) -> Result<bool> {
-        Ok(self.first(db).await?.is_some())
+        Ok(self.clone().limit(1).count_limited(db).await? > 0)
     }
 
-    /// Deletes the matching rows. Refuses a query with no filter: use
-    /// [`Select::delete_all`] to say that is what you mean.
+    async fn count_limited<E: Executor + ?Sized>(&self, db: &E) -> Result<i64> {
+        // first() would run after_find hooks; existence needs none.
+        let (sql, args) = self.build::<E::Dialect>(Kind::Select, &[])?;
+        Ok(db.query(&sql, &args).await?.len() as i64)
+    }
+
+    /// Deletes the matching rows — on a soft-delete table, marks them
+    /// deleted. Refuses a query with no filter: use [`Select::delete_all`]
+    /// to say that is what you mean.
     pub async fn delete<E: Executor + ?Sized>(&self, db: &E) -> Result<u64> {
         if self.filter.is_none() {
             return Err(Error::Unsupported(
@@ -618,9 +772,49 @@ impl<M: Model> Select<M> {
         self.delete_all(db).await
     }
 
-    /// Deletes the matching rows, every row if there is no filter.
+    /// Deletes (or, on a soft-delete table, marks deleted) the matching rows,
+    /// every row if there is no filter.
     pub async fn delete_all<E: Executor + ?Sized>(&self, db: &E) -> Result<u64> {
-        let (sql, args) = self.build::<E::Dialect>(Kind::Delete, &[]);
+        let kind = if M::TABLE.soft_delete().is_some() {
+            Kind::SoftDelete
+        } else {
+            Kind::Delete
+        };
+        let q = if kind == Kind::SoftDelete {
+            Select {
+                deleted: Deleted::Exclude,
+                ..self.clone()
+            }
+        } else {
+            self.clone()
+        };
+        let (sql, args) = q.build::<E::Dialect>(kind, &[])?;
+        db.execute(&sql, &args).await
+    }
+
+    /// Removes the matching rows for good, soft-delete table or not.
+    /// Refuses a query with no filter.
+    pub async fn force_delete<E: Executor + ?Sized>(&self, db: &E) -> Result<u64> {
+        if self.filter.is_none() {
+            return Err(Error::Unsupported("DELETE with no filter".into()));
+        }
+        let (sql, args) = self.build::<E::Dialect>(Kind::Delete, &[])?;
+        db.execute(&sql, &args).await
+    }
+
+    /// Clears the soft-delete marker on the matching deleted rows.
+    pub async fn restore<E: Executor + ?Sized>(&self, db: &E) -> Result<u64> {
+        if M::TABLE.soft_delete().is_none() {
+            return Err(Error::Unsupported(format!(
+                "{} has no soft_delete column",
+                M::TABLE.name
+            )));
+        }
+        let q = Select {
+            deleted: Deleted::Only,
+            ..self.clone()
+        };
+        let (sql, args) = q.build::<E::Dialect>(Kind::Restore, &[])?;
         db.execute(&sql, &args).await
     }
 
@@ -633,7 +827,18 @@ impl<M: Model> Select<M> {
         if set.is_empty() {
             return Ok(0);
         }
-        let (sql, args) = self.build::<E::Dialect>(Kind::Update, &set);
+        let (sql, args) = self.build::<E::Dialect>(Kind::Update, &set)?;
         db.execute(&sql, &args).await
+    }
+}
+
+fn and(a: Option<Expr>, b: Expr) -> Expr {
+    match a {
+        None => b,
+        Some(Expr::And(mut xs)) => {
+            xs.push(b);
+            Expr::And(xs)
+        }
+        Some(e) => Expr::And(vec![e, b]),
     }
 }

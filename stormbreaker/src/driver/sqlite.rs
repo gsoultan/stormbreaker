@@ -44,6 +44,10 @@ impl SqliteDb {
     }
 }
 
+/// The form `CURRENT_TIMESTAMP` writes, with fractional seconds when there
+/// are any, so text comparison orders instants correctly.
+const TS_FORMAT: &str = "%Y-%m-%d %H:%M:%S%.f";
+
 type Query<'q> = sqlx::query::Query<'q, Backend, SqliteArguments<'q>>;
 
 fn bind_all<'q>(mut q: Query<'q>, args: &'q [Value]) -> Query<'q> {
@@ -53,7 +57,8 @@ fn bind_all<'q>(mut q: Query<'q>, args: &'q [Value]) -> Query<'q> {
                 ColumnType::Real | ColumnType::Double => q.bind(None::<f64>),
                 ColumnType::Text | ColumnType::Varchar(_) => q.bind(None::<String>),
                 ColumnType::Bytes => q.bind(None::<Vec<u8>>),
-                _ => q.bind(None::<i64>),
+                ColumnType::Bool | ColumnType::SmallInt | ColumnType::Int | ColumnType::BigInt => q.bind(None::<i64>),
+                _ => q.bind(None::<String>),
             },
             Value::Bool(b) => q.bind(*b),
             Value::I16(n) => q.bind(*n),
@@ -63,6 +68,14 @@ fn bind_all<'q>(mut q: Query<'q>, args: &'q [Value]) -> Query<'q> {
             Value::F64(f) => q.bind(*f),
             Value::Text(s) => q.bind(s.as_str()),
             Value::Bytes(b) => q.bind(b.as_slice()),
+            // SQLite has no such types: each is stored as text that sorts
+            // and compares the way the value does.
+            Value::Uuid(u) => q.bind(u.to_string()),
+            Value::Timestamp(t) => q.bind(t.naive_utc().format(TS_FORMAT).to_string()),
+            Value::DateTime(t) => q.bind(t.format(TS_FORMAT).to_string()),
+            Value::Date(d) => q.bind(d.format("%Y-%m-%d").to_string()),
+            Value::Json(j) => q.bind(j.to_string()),
+            Value::Decimal(d) => q.bind(d.to_string()),
         };
     }
     q

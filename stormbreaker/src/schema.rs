@@ -17,6 +17,16 @@ pub enum ColumnType {
     /// A bounded string: `#[storm(max_len = N)]`.
     Varchar(u32),
     Bytes,
+    Uuid,
+    /// A point in time: `timestamptz` on PostgreSQL. `chrono::DateTime<Utc>`.
+    Timestamp,
+    /// A wall-clock date and time with no zone. `chrono::NaiveDateTime`.
+    DateTime,
+    Date,
+    /// `jsonb` on PostgreSQL. `serde_json::Value`.
+    Json,
+    /// Exact decimal. `rust_decimal::Decimal`.
+    Decimal,
 }
 
 impl ColumnType {
@@ -54,6 +64,21 @@ pub struct ColumnDef {
     /// the new one renames instead of dropping and adding — which would lose
     /// the column's data.
     pub renamed_from: Option<&'static str>,
+    /// The soft-delete marker: `#[storm(soft_delete)]` on a nullable
+    /// timestamp. Deleting sets it; reads leave out rows where it is set.
+    pub soft_delete: bool,
+}
+
+/// A foreign key declared on the model, with `#[storm(references = "t(c)")]`
+/// on a field or `#[storm(foreign_key(...))]` on the struct.
+#[derive(Debug, Clone, Copy)]
+pub struct ForeignKeyDef {
+    pub name: &'static str,
+    pub columns: &'static [&'static str],
+    pub ref_table: &'static str,
+    pub ref_columns: &'static [&'static str],
+    /// `CASCADE`, `RESTRICT`, `SET NULL`, `SET DEFAULT` or `NO ACTION`.
+    pub on_delete: &'static str,
 }
 
 /// A multi-column index declared on the model with
@@ -71,6 +96,7 @@ pub struct TableDef {
     pub name: &'static str,
     pub columns: &'static [ColumnDef],
     pub indexes: &'static [IndexDef],
+    pub foreign_keys: &'static [ForeignKeyDef],
 }
 
 impl TableDef {
@@ -79,8 +105,17 @@ impl TableDef {
         self.columns.iter().enumerate().find(|(_, c)| c.primary_key)
     }
 
+    /// The soft-delete column, if the model has one.
+    pub fn soft_delete(&self) -> Option<&'static ColumnDef> {
+        self.columns.iter().find(|c| c.soft_delete)
+    }
+
     /// Lowers the definition to the owned form a diff reads.
+    ///
+    /// On a soft-delete table every unique index is PARTIAL, scoped to the
+    /// live rows: otherwise a deleted row would keep its email hostage.
     pub fn to_table(&self) -> Table {
+        let live = self.soft_delete().map(|c| format!("{} IS NULL", c.name));
         let mut indexes: Vec<Index> = Vec::new();
         for c in self.columns {
             if c.unique && !c.primary_key {
@@ -88,12 +123,14 @@ impl TableDef {
                     name: format!("{}_{}_key", self.name, c.name),
                     columns: vec![c.name.to_string()],
                     unique: true,
+                    predicate: live.clone(),
                 });
             } else if c.indexed && !c.primary_key {
                 indexes.push(Index {
                     name: format!("{}_{}_idx", self.name, c.name),
                     columns: vec![c.name.to_string()],
                     unique: false,
+                    predicate: None,
                 });
             }
         }
@@ -102,8 +139,20 @@ impl TableDef {
                 name: i.name.to_string(),
                 columns: i.columns.iter().map(|s| s.to_string()).collect(),
                 unique: i.unique,
+                predicate: if i.unique { live.clone() } else { None },
             });
         }
+        let foreign_keys = self
+            .foreign_keys
+            .iter()
+            .map(|f| ForeignKey {
+                name: Some(f.name.to_string()),
+                columns: f.columns.iter().map(|s| s.to_string()).collect(),
+                ref_table: f.ref_table.to_string(),
+                ref_columns: f.ref_columns.iter().map(|s| s.to_string()).collect(),
+                on_delete: f.on_delete.to_string(),
+            })
+            .collect();
         Table {
             name: self.name.to_string(),
             columns: self
@@ -121,7 +170,7 @@ impl TableDef {
                 })
                 .collect(),
             indexes,
-            foreign_keys: Vec::new(),
+            foreign_keys,
         }
     }
 }
@@ -132,9 +181,6 @@ pub struct Table {
     pub name: String,
     pub columns: Vec<Column>,
     pub indexes: Vec<Index>,
-    /// Foreign keys, as introspection reads them. Models do not declare
-    /// them yet, so a diff does not compare them; it reads them to know
-    /// which tables a rebuild would disturb.
     pub foreign_keys: Vec<ForeignKey>,
 }
 
@@ -167,12 +213,35 @@ pub struct Index {
     pub name: String,
     pub columns: Vec<String>,
     pub unique: bool,
+    /// The WHERE of a partial index.
+    pub predicate: Option<String>,
 }
 
-/// A foreign key read from a live database.
+/// Normalises a SQL predicate for comparison: catalogues add parentheses,
+/// quotes and casing the model did not write.
+pub fn normalize_predicate(p: &str) -> String {
+    let s: String = p.chars().filter(|c| !matches!(c, '"' | '`' | '(' | ')')).collect();
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase()
+}
+
+/// An owned foreign key.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ForeignKey {
+    /// The constraint's name. SQLite does not record one.
+    pub name: Option<String>,
     pub columns: Vec<String>,
     pub ref_table: String,
     pub ref_columns: Vec<String>,
+    /// Upper case, `NO ACTION` when unspecified.
+    pub on_delete: String,
+}
+
+impl ForeignKey {
+    /// Whether two keys constrain the same thing the same way, names aside.
+    pub fn same_as(&self, o: &ForeignKey) -> bool {
+        self.columns == o.columns
+            && self.ref_table == o.ref_table
+            && self.ref_columns == o.ref_columns
+            && self.on_delete == o.on_delete
+    }
 }

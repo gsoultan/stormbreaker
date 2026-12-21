@@ -47,6 +47,7 @@ pub mod dialect;
 pub mod driver;
 pub mod error;
 pub mod executor;
+pub mod hooks;
 pub mod migrate;
 pub mod model;
 pub mod query;
@@ -55,8 +56,8 @@ pub mod value;
 
 pub use error::{ConstraintError, ConstraintKind, DecodeError, Error, Result};
 pub use executor::{BoxFuture, Database, Executor, Transaction};
-pub use model::{Crud, Model};
-pub use query::{Assign, Col, Order, Pred, Select};
+pub use model::{Crud, Hooks, Model, OnConflict};
+pub use query::{AnyCol, Assign, Col, LockWait, Order, Pred, Select};
 pub use stormbreaker_macros::Model;
 pub use value::{Row, SqlType, Value};
 
@@ -64,7 +65,7 @@ pub use value::{Row, SqlType, Value};
 pub mod prelude {
     pub use crate::dialect::{Dialect, MySql, Postgres, Sqlite};
     pub use crate::executor::{Database, Executor, Transaction};
-    pub use crate::model::{Crud, Model};
+    pub use crate::model::{Crud, Hooks, Model, OnConflict};
     pub use crate::query::Pred;
     pub use stormbreaker_macros::Model;
 }
