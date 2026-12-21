@@ -19,7 +19,8 @@ The storm revision each phase was checked against is recorded below.
 | Shape mask → cached statement | Shape hash → cached statement (`cache.rs`) | Same thesis: a dynamic query's text is built once per structure and values are always bound. |
 | Dialect is a build-time parameter | Dialect is a zero-sized type parameter | Monomorphisation gives "no dialect branch at run time" for free. |
 | `Executor` port, four methods (ADR-0005) | `Executor` trait, two methods, plus `Database`/`Transaction` (ADR-0011) | Object-safe, so it can be decorated (hooks, caching, counting). `CopyFrom` and `Batch` come back with phase 3. |
-| caduceus, storm's own pure-Go drivers | [sqlx](https://github.com/launchbadge/sqlx) | sqlx is Rust's pure-Rust PostgreSQL/MySQL client plus a bundled SQLite, async on tokio. Writing our own drivers is out of scope; only `driver/` names sqlx. |
+| caduceus, storm's own pure-Go drivers | [dbio](https://github.com/gsoultan/dbio), caduceus's Rust port | PostgreSQL runs on `dbio-postgres`, and MySQL will run on `dbio-mysql`. dbio has no SQLite driver, so SQLite runs on rusqlite's bundled libsqlite3, as storm reaches SQLite outside caduceus. Only `driver/` names a driver. |
+| Blocking `database/sql`-style calls | A blocking port over dbio's blocking connections and pool | Same model as storm in Go. dbio's async API runs on kinetio, a thread-per-core runtime whose connections belong to one core; a kinetio front end comes later as a feature. From tokio, call the port through `spawn_blocking`. |
 | `migrate.Auto` + `DestructiveError` | `migrate::auto` + `Error::Destructive` | Same contract: refuse the whole plan, advisory lock, plan after the lock, one transaction. |
 | `AutoOptions.Accept` | `AutoOptions::accept` | Same. |
 | SQLite table rebuild | Same, `ChangeKind::RebuildTable` | Same guard, plus `PRAGMA foreign_key_check` before commit. |
@@ -63,8 +64,9 @@ Checked against storm `main` at `ad7b640` (no storm commits landed between phase
 
 ### Phase 4 — more engines
 
-- MySQL/MariaDB at run time (sqlx-mysql), with `auto` and introspection.
-- SQL Server (tiberius), Oracle (experimental), CockroachDB (PostgreSQL client, with its refusals), ClickHouse (emulated keys and counts).
+- MySQL/MariaDB at run time (dbio-mysql), with `auto` and introspection.
+- An async front end on dbio's kinetio runtime, behind a feature.
+- SQL Server (dbio-mssql), Oracle (experimental), CockroachDB (PostgreSQL client, with its refusals), ClickHouse (emulated keys and counts).
 - Functions, views and triggers as part of the model; partitions; range types.
 
 ### Phase 5 — beyond SQL, and the tooling
@@ -78,5 +80,5 @@ Checked against storm `main` at `ad7b640` (no storm commits landed between phase
 
 ## What is not ported, and why
 
-- **storm's own wire-protocol decoders** (`runtime/mydec`, `msdec`, the binary PostgreSQL decoders). sqlx already decodes the binary protocols; re-implementing them would be porting caduceus, which this project decided not to do.
+- **storm's own wire-protocol decoders** (`runtime/mydec`, `msdec`, the binary PostgreSQL decoders). dbio, caduceus's Rust port, already decodes the binary protocols.
 - **Go-specific tooling**: `tool/discover` (source analysis of a Go module), `cmd/genbench`, the `archcheck` rules about Go files per folder. Rust's module system and `cargo clippy` take their place.

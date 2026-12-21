@@ -32,7 +32,6 @@ for what is ported, what is next, and how storm's design maps to Rust.
 ```toml
 [dependencies]
 stormbreaker = { git = "https://github.com/gsoultan/stormbreaker", features = ["sqlite"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
 ```rust
@@ -53,24 +52,22 @@ struct User {
     age: i32,
 }
 
-#[tokio::main]
-async fn main() -> stormbreaker::Result<()> {
-    let db = SqliteDb::connect("sqlite://app.db?mode=rwc").await?;
-    migrate::auto(&db, &[User::TABLE], AutoOptions::default()).await?;
+fn main() -> stormbreaker::Result<()> {
+    let db = SqliteDb::connect("sqlite://app.db?mode=rwc")?;
+    migrate::auto(&db, &[User::TABLE], AutoOptions::default())?;
 
     let mut u = User { id: 0, email: "ada@example.com".into(), name: None, age: 36 };
-    u.insert(&db).await?; // u.id is now set
+    u.insert(&db)?; // u.id is now set
 
     let adults = User::query()
         .filter(User::AGE.ge(18).and(User::NAME.eq(None)))
         .order_by(User::ID.desc())
         .limit(20)
-        .all(&db)
-        .await?;
+        .all(&db)?;
 
-    let tx = db.begin().await?;
-    User::query().filter(User::ID.is_in(adults.iter().map(|u| u.id))).delete(&tx).await?;
-    tx.commit().await?;
+    let tx = db.begin()?;
+    User::query().filter(User::ID.is_in(adults.iter().map(|u| u.id))).delete(&tx)?;
+    tx.commit()?;
     Ok(())
 }
 ```
@@ -94,18 +91,18 @@ struct Post {
 }
 
 impl Hooks for Post {
-    async fn before_create<E: Executor + ?Sized>(&mut self, _db: &E) -> stormbreaker::Result<()> {
+    fn before_create<E: Executor + ?Sized>(&mut self, _db: &E) -> stormbreaker::Result<()> {
         self.slug = self.slug.to_lowercase();
         Ok(())
     }
 }
 
 // Insert, or update the title of the live post with this slug.
-post.upsert(&db, OnConflict::columns([Post::SLUG.any()]).update_all()).await?;
+post.upsert(&db, OnConflict::columns([Post::SLUG.any()]).update_all())?;
 
 // A queue worker's claim.
-let tx = db.begin().await?;
-let jobs = Job::query().filter(Job::STATE.eq("ready")).limit(10).for_update().skip_locked().all(&tx).await?;
+let tx = db.begin()?;
+let jobs = Job::query().filter(Job::STATE.eq("ready")).limit(10).for_update().skip_locked().all(&tx)?;
 ```
 
 Wrap any database in `hooks::Hooked` to see (or refuse) every statement it
@@ -115,16 +112,16 @@ sends, for logging, tracing and metrics.
 
 ```rust
 // Review first: the steps and their SQL, nothing applied.
-let plan = migrate::plan(&db, &[User::TABLE], &AutoOptions::default()).await?;
+let plan = migrate::plan(&db, &[User::TABLE], &AutoOptions::default())?;
 println!("{}", plan.sql()); // destructive steps are marked with a comment
 
 // Apply. A destructive step makes this return Error::Destructive, and
 // nothing at all is applied.
-migrate::auto(&db, &[User::TABLE], AutoOptions::default()).await?;
+migrate::auto(&db, &[User::TABLE], AutoOptions::default())?;
 
 // Allow one kind of destructive step after review, refuse the rest.
 use stormbreaker::migrate::Object;
-migrate::auto(&db, &[User::TABLE], AutoOptions::default().accept(|c| c.object == Object::Index)).await?;
+migrate::auto(&db, &[User::TABLE], AutoOptions::default().accept(|c| c.object == Object::Index))?;
 ```
 
 On SQLite, a change it has no `ALTER` for becomes one table rebuild, copying

@@ -11,49 +11,48 @@ use stormbreaker::driver::postgres::PgDb;
 use stormbreaker::migrate::{self, AutoOptions};
 use stormbreaker::prelude::*;
 
-async fn fresh(name: &str) -> Option<PgDb> {
+fn fresh(name: &str) -> Option<PgDb> {
     let url = std::env::var("STORMBREAKER_PG_URL").ok()?;
-    let admin = PgDb::connect(&url).await.expect("connect");
+    let admin = PgDb::connect(&url).expect("connect");
     admin
         .execute(&format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"), &[])
-        .await
         .unwrap();
-    admin.execute(&format!("CREATE DATABASE {name}"), &[]).await.unwrap();
-    admin.close().await;
+    admin.execute(&format!("CREATE DATABASE {name}"), &[]).unwrap();
+    admin.close();
     let base = url.rsplit_once('/').map(|(b, _)| b).unwrap_or(&url);
-    Some(PgDb::connect(&format!("{base}/{name}")).await.expect("connect"))
+    Some(PgDb::connect(&format!("{base}/{name}")).expect("connect"))
 }
 
-#[tokio::test]
-async fn phase2_behaviour() {
-    let Some(db) = fresh("stormbreaker_phase2").await else {
+#[test]
+fn phase2_behaviour() {
+    let Some(db) = fresh("stormbreaker_phase2") else {
         eprintln!("STORMBREAKER_PG_URL not set; skipping");
         return;
     };
-    let plan = migrate::auto(&db, MODELS, AutoOptions::default()).await.unwrap();
+    let plan = migrate::auto(&db, MODELS, AutoOptions::default()).unwrap();
     assert!(plan.sql().contains("WHERE deleted_at IS NULL"), "{}", plan.sql());
-    let again = migrate::plan(&db, MODELS, &AutoOptions::default()).await.unwrap();
+    let again = migrate::plan(&db, MODELS, &AutoOptions::default()).unwrap();
     assert!(
         again.is_empty(),
         "partial indexes and foreign keys read back as declared:\n{}",
         again.sql()
     );
-    shared(&db).await;
+    shared(&db);
 }
 
-#[tokio::test]
-async fn skip_locked_claims_each_job_once() {
-    let Some(db) = fresh("stormbreaker_locks").await else {
+#[test]
+fn skip_locked_claims_each_job_once() {
+    let Some(db) = fresh("stormbreaker_locks") else {
         return;
     };
-    migrate::auto(&db, MODELS, AutoOptions::default()).await.unwrap();
+    migrate::auto(&db, MODELS, AutoOptions::default()).unwrap();
     let mut jobs: Vec<Job> = (0..4)
         .map(|_| Job {
             id: 0,
             state: "ready".into(),
         })
         .collect();
-    Job::insert_many(&mut jobs, &db).await.unwrap();
+    Job::insert_many(&mut jobs, &db).unwrap();
 
     let claim = || {
         Job::query()
@@ -63,10 +62,10 @@ async fn skip_locked_claims_each_job_once() {
             .for_update()
             .skip_locked()
     };
-    let t1 = db.begin().await.unwrap();
-    let t2 = db.begin().await.unwrap();
-    let a = claim().all(&t1).await.unwrap();
-    let b = claim().all(&t2).await.unwrap();
+    let t1 = db.begin().unwrap();
+    let t2 = db.begin().unwrap();
+    let a = claim().all(&t1).unwrap();
+    let b = claim().all(&t2).unwrap();
     assert_eq!(a.len(), 2);
     assert_eq!(b.len(), 2);
     assert!(
@@ -75,15 +74,10 @@ async fn skip_locked_claims_each_job_once() {
     );
 
     // NOWAIT fails at once on a held row instead of queueing behind it.
-    let t3 = db.begin().await.unwrap();
-    let held = Job::query()
-        .filter(Job::ID.eq(a[0].id))
-        .for_update()
-        .no_wait()
-        .all(&t3)
-        .await;
+    let t3 = db.begin().unwrap();
+    let held = Job::query().filter(Job::ID.eq(a[0].id)).for_update().no_wait().all(&t3);
     assert!(held.is_err(), "row is locked by t1");
-    t3.rollback().await.unwrap();
-    t1.commit().await.unwrap();
-    t2.commit().await.unwrap();
+    t3.rollback().unwrap();
+    t1.commit().unwrap();
+    t2.commit().unwrap();
 }

@@ -10,17 +10,18 @@ authors.workspace = true
 
 [features]
 default = ["sqlite"]
-sqlite = ["sqlx/sqlite"]
-postgres = ["sqlx/postgres", "sqlx/rust_decimal"]
+# SQLite through rusqlite's bundled libsqlite3: dbio has no SQLite driver,
+# just as storm reaches SQLite outside caduceus.
+sqlite = ["dep:rusqlite"]
+# PostgreSQL through dbio-postgres, the Rust port of caduceus.
+postgres = ["dep:dbio-postgres", "dep:dbio-core"]
 
 [dependencies]
 stormbreaker-macros = { path = "../stormbreaker-macros", version = "0.1.0" }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "uuid", "chrono", "json"] }
+dbio-postgres = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", default-features = false, optional = true }
+dbio-core = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", optional = true }
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 uuid = "1"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 serde_json = "1"
 rust_decimal = { version = "1", default-features = false, features = ["std"] }
-tokio = { version = "1", features = ["sync"] }
-
-[dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

@@ -30,13 +30,13 @@
 //!     name: Option<String>,
 //! }
 //!
-//! # async fn run() -> stormbreaker::Result<()> {
-//! let db = stormbreaker::driver::sqlite::SqliteDb::memory().await?;
-//! stormbreaker::migrate::auto(&db, &[User::TABLE], Default::default()).await?;
+//! # fn run() -> stormbreaker::Result<()> {
+//! let db = stormbreaker::driver::sqlite::SqliteDb::memory()?;
+//! stormbreaker::migrate::auto(&db, &[User::TABLE], Default::default())?;
 //!
 //! let mut u = User { id: 0, email: "a@example.com".into(), name: None };
-//! u.insert(&db).await?;
-//! let found = User::query().filter(User::EMAIL.eq("a@example.com")).first(&db).await?;
+//! u.insert(&db)?;
+//! let found = User::query().filter(User::EMAIL.eq("a@example.com")).first(&db)?;
 //! # Ok(()) }
 //! ```
 
@@ -55,7 +55,7 @@ pub mod schema;
 pub mod value;
 
 pub use error::{ConstraintError, ConstraintKind, DecodeError, Error, Result};
-pub use executor::{BoxFuture, Database, Executor, Transaction};
+pub use executor::{Database, Executor, Transaction};
 pub use model::{Crud, Hooks, Model, OnConflict};
 pub use query::{AnyCol, Assign, Col, LockWait, Order, Pred, Select};
 pub use stormbreaker_macros::Model;

@@ -1,104 +1,334 @@
-//! PostgreSQL, through sqlx's pure-Rust client.
+//! PostgreSQL, through dbio-postgres: a driver written from the protocol up,
+//! with a statement cache keyed by SQL text and binary formats for the
+//! common types.
 
-use sqlx::postgres::{PgArguments, PgPoolOptions, PgRow};
-use sqlx::{Postgres as Backend, Row as _, TypeInfo as _, ValueRef as _};
+use std::str::FromStr;
+use std::sync::{Mutex, MutexGuard};
+
+use dbio_postgres::types::{oid, Date as PgDate, IsNull, Numeric, Timestamp as PgTimestamp};
+use dbio_postgres::{Conn, Manager, Pool, PoolConfig, ToSql, Uuid as PgUuid};
 
 use crate::dialect::Postgres;
-use crate::error::{DecodeError, Error, Result};
+use crate::error::{ConstraintKind, DecodeError, Error, Result};
 use crate::schema::ColumnType;
 use crate::value::{Row, Value};
 
-super::sqlx_adapter!(PgDb, PgTx, Backend, Postgres);
+type PooledOwned = dbio_core::pool::PooledOwned<Manager>;
+
+/// A pool of connections to one database.
+#[derive(Clone)]
+pub struct PgDb {
+    pool: Pool,
+}
+
+impl std::fmt::Debug for PgDb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PgDb(..)")
+    }
+}
 
 impl PgDb {
     /// Connects a pool to a URL such as `postgres://user:pass@host/db`.
-    pub async fn connect(url: &str) -> Result<Self> {
-        let pool = PgPoolOptions::new().connect(url).await.map_err(super::map_err)?;
-        Ok(Self::from_pool(pool))
+    /// The first connection is opened now, so a bad URL or password fails
+    /// here rather than at the first query.
+    pub fn connect(url: &str) -> Result<Self> {
+        Self::connect_with(url, PoolConfig::default())
+    }
+
+    /// Connects with your own pool settings.
+    pub fn connect_with(url: &str, config: PoolConfig) -> Result<Self> {
+        let pool = dbio_postgres::pool(url, config).map_err(map_err)?;
+        let db = PgDb { pool };
+        db.pool.get().map_err(pool_err)?;
+        Ok(db)
+    }
+
+    /// Wraps a pool you configured yourself.
+    pub fn from_pool(pool: Pool) -> Self {
+        PgDb { pool }
+    }
+
+    /// The underlying dbio pool.
+    pub fn pool(&self) -> &Pool {
+        &self.pool
+    }
+
+    /// Closes the pool: idle connections now, lent ones as they come back.
+    pub fn close(&self) {
+        self.pool.close()
     }
 }
 
-type Query<'q> = sqlx::query::Query<'q, Backend, PgArguments>;
+impl crate::Executor for PgDb {
+    type Dialect = Postgres;
 
-fn bind_all<'q>(mut q: Query<'q>, args: &'q [Value]) -> Query<'q> {
-    for a in args {
-        // A NULL is bound with its column's type: PostgreSQL types every
-        // parameter, and a bigint NULL is not assignable to a text column.
-        q = match a {
-            Value::Null(ty) => match ty {
-                ColumnType::Bool => q.bind(None::<bool>),
-                ColumnType::SmallInt => q.bind(None::<i16>),
-                ColumnType::Int => q.bind(None::<i32>),
-                ColumnType::BigInt => q.bind(None::<i64>),
-                ColumnType::Real => q.bind(None::<f32>),
-                ColumnType::Double => q.bind(None::<f64>),
-                ColumnType::Text | ColumnType::Varchar(_) => q.bind(None::<String>),
-                ColumnType::Bytes => q.bind(None::<Vec<u8>>),
-                ColumnType::Uuid => q.bind(None::<uuid::Uuid>),
-                ColumnType::Timestamp => q.bind(None::<chrono::DateTime<chrono::Utc>>),
-                ColumnType::DateTime => q.bind(None::<chrono::NaiveDateTime>),
-                ColumnType::Date => q.bind(None::<chrono::NaiveDate>),
-                ColumnType::Json => q.bind(None::<sqlx::types::Json<serde_json::Value>>),
-                ColumnType::Decimal => q.bind(None::<rust_decimal::Decimal>),
-            },
-            Value::Bool(b) => q.bind(*b),
-            Value::I16(n) => q.bind(*n),
-            Value::I32(n) => q.bind(*n),
-            Value::I64(n) => q.bind(*n),
-            Value::F32(f) => q.bind(*f),
-            Value::F64(f) => q.bind(*f),
-            Value::Text(s) => q.bind(s.as_str()),
-            Value::Bytes(b) => q.bind(b.as_slice()),
-            Value::Uuid(u) => q.bind(*u),
-            Value::Timestamp(t) => q.bind(*t),
-            Value::DateTime(t) => q.bind(*t),
-            Value::Date(d) => q.bind(*d),
-            Value::Json(j) => q.bind(sqlx::types::Json(j)),
-            Value::Decimal(d) => q.bind(*d),
+    fn query(&self, sql: &str, args: &[Value]) -> Result<Vec<Row>> {
+        let mut conn = self.pool.get().map_err(pool_err)?;
+        query(&mut conn, sql, args)
+    }
+
+    fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {
+        let mut conn = self.pool.get().map_err(pool_err)?;
+        execute(&mut conn, sql, args)
+    }
+}
+
+impl crate::Database for PgDb {
+    type Tx = PgTx;
+
+    fn begin(&self) -> Result<PgTx> {
+        let mut conn = self.pool.get_owned().map_err(pool_err)?;
+        conn.batch_execute("BEGIN").map_err(map_err)?;
+        Ok(PgTx {
+            conn: Mutex::new(Some(conn)),
+        })
+    }
+}
+
+/// A transaction on one pooled connection. Dropped without
+/// [`commit`](crate::Transaction::commit), it rolls back.
+pub struct PgTx {
+    // `Some` until the transaction ends.
+    conn: Mutex<Option<PooledOwned>>,
+}
+
+impl std::fmt::Debug for PgTx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PgTx(..)")
+    }
+}
+
+impl PgTx {
+    fn lock(&self) -> MutexGuard<'_, Option<PooledOwned>> {
+        // A panic mid-statement leaves the connection mid-protocol, but the
+        // pool discards a connection that is not idle when it comes back.
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn finish(&self, sql: &str) -> Result<()> {
+        match self.lock().take() {
+            Some(mut conn) => conn.batch_execute(sql).map_err(map_err),
+            None => Err(Error::Unsupported("the transaction has already ended".into())),
+        }
+    }
+}
+
+impl crate::Executor for PgTx {
+    type Dialect = Postgres;
+
+    fn query(&self, sql: &str, args: &[Value]) -> Result<Vec<Row>> {
+        let mut g = self.lock();
+        let conn = g.as_mut().ok_or_else(ended)?;
+        query(conn, sql, args)
+    }
+
+    fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {
+        let mut g = self.lock();
+        let conn = g.as_mut().ok_or_else(ended)?;
+        execute(conn, sql, args)
+    }
+}
+
+impl crate::Transaction for PgTx {
+    fn commit(self) -> Result<()> {
+        self.finish("COMMIT")
+    }
+
+    fn rollback(self) -> Result<()> {
+        self.finish("ROLLBACK")
+    }
+}
+
+impl Drop for PgTx {
+    fn drop(&mut self) {
+        if let Some(mut conn) = self.lock().take() {
+            // If this fails the connection is not idle, and the pool drops it.
+            let _ = conn.batch_execute("ROLLBACK");
+        }
+    }
+}
+
+fn ended() -> Error {
+    Error::Unsupported("the transaction has already ended".into())
+}
+
+fn query(conn: &mut Conn, sql: &str, args: &[Value]) -> Result<Vec<Row>> {
+    let params: Vec<Arg<'_>> = args.iter().map(Arg).collect();
+    let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|a| a as &(dyn ToSql + Sync)).collect();
+    let mut rows = conn.query(sql, &refs).map_err(map_err)?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next().map_err(map_err)? {
+        out.push(read_row(&row)?);
+    }
+    Ok(out)
+}
+
+fn execute(conn: &mut Conn, sql: &str, args: &[Value]) -> Result<u64> {
+    let params: Vec<Arg<'_>> = args.iter().map(Arg).collect();
+    let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|a| a as &(dyn ToSql + Sync)).collect();
+    conn.execute(sql, &refs).map_err(map_err)
+}
+
+/// Turns a dbio error into the crate's, lifting constraint violations
+/// (SQLSTATE class 23) into [`Error::Constraint`].
+fn map_err(e: dbio_postgres::Error) -> Error {
+    if let Some(db) = e.as_db() {
+        let kind = match db.code.as_str() {
+            "23505" => Some(ConstraintKind::Unique),
+            "23503" => Some(ConstraintKind::ForeignKey),
+            "23502" => Some(ConstraintKind::NotNull),
+            "23514" => Some(ConstraintKind::Check),
+            _ => None,
         };
+        if let Some(kind) = kind {
+            return super::constraint(kind, db.constraint.clone(), db.message.clone());
+        }
     }
-    q
+    Error::Driver(Box::new(e))
 }
 
-fn read_row(row: &PgRow) -> Result<Row> {
-    let n = row.len();
-    let mut out = Vec::with_capacity(n);
-    for i in 0..n {
-        let raw = row.try_get_raw(i).map_err(super::map_err)?;
-        if raw.is_null() {
+fn pool_err(e: dbio_postgres::PoolError<dbio_postgres::Error>) -> Error {
+    match e {
+        dbio_postgres::PoolError::Connect(e) => map_err(e),
+        other => Error::Driver(other.to_string().into()),
+    }
+}
+
+/// Microseconds between the Unix epoch and a chrono instant.
+fn micros(t: chrono::NaiveDateTime) -> i64 {
+    t.and_utc().timestamp_micros()
+}
+
+/// A [`Value`] as a dbio parameter. The server says each parameter's type,
+/// and the value is encoded for that type.
+struct Arg<'a>(&'a Value);
+
+impl ToSql for Arg<'_> {
+    fn type_oid(&self) -> u32 {
+        match self.0 {
+            Value::Null(ty) => null_oid(ty),
+            Value::Bool(_) => oid::BOOL,
+            Value::I16(_) => oid::INT2,
+            Value::I32(_) => oid::INT4,
+            Value::I64(_) => oid::INT8,
+            Value::F32(_) => oid::FLOAT4,
+            Value::F64(_) => oid::FLOAT8,
+            Value::Text(_) => oid::TEXT,
+            Value::Bytes(_) => oid::BYTEA,
+            Value::Uuid(_) => oid::UUID,
+            Value::Timestamp(_) => oid::TIMESTAMPTZ,
+            Value::DateTime(_) => oid::TIMESTAMP,
+            Value::Date(_) => oid::DATE,
+            Value::Json(_) => oid::JSONB,
+            Value::Decimal(_) => oid::NUMERIC,
+        }
+    }
+
+    fn to_sql(&self, ty: u32, out: &mut Vec<u8>) -> dbio_postgres::Result<IsNull> {
+        match self.0 {
+            Value::Null(_) => Ok(IsNull::Yes),
+            Value::Bool(b) => b.to_sql(ty, out),
+            Value::I16(n) => n.to_sql(ty, out),
+            Value::I32(n) => n.to_sql(ty, out),
+            Value::I64(n) => n.to_sql(ty, out),
+            Value::F32(f) => f.to_sql(ty, out),
+            Value::F64(f) => f.to_sql(ty, out),
+            Value::Text(s) => s.as_str().to_sql(ty, out),
+            Value::Bytes(b) => b.as_slice().to_sql(ty, out),
+            Value::Uuid(u) => PgUuid(*u.as_bytes()).to_sql(ty, out),
+            Value::Timestamp(t) => PgTimestamp::from_unix_micros(t.timestamp_micros()).to_sql(ty, out),
+            Value::DateTime(t) => PgTimestamp::from_unix_micros(micros(*t)).to_sql(ty, out),
+            Value::Date(d) => PgDate(days_since_2000(*d)).to_sql(ty, out),
+            Value::Json(j) => j.to_string().to_sql(ty, out),
+            Value::Decimal(d) => Numeric(d.to_string()).to_sql(ty, out),
+        }
+    }
+}
+
+fn null_oid(ty: &ColumnType) -> u32 {
+    match ty {
+        ColumnType::Bool => oid::BOOL,
+        ColumnType::SmallInt => oid::INT2,
+        ColumnType::Int => oid::INT4,
+        ColumnType::BigInt => oid::INT8,
+        ColumnType::Real => oid::FLOAT4,
+        ColumnType::Double => oid::FLOAT8,
+        ColumnType::Text | ColumnType::Varchar(_) => oid::TEXT,
+        ColumnType::Bytes => oid::BYTEA,
+        ColumnType::Uuid => oid::UUID,
+        ColumnType::Timestamp => oid::TIMESTAMPTZ,
+        ColumnType::DateTime => oid::TIMESTAMP,
+        ColumnType::Date => oid::DATE,
+        ColumnType::Json => oid::JSONB,
+        ColumnType::Decimal => oid::NUMERIC,
+    }
+}
+
+fn pg_epoch() -> chrono::NaiveDate {
+    chrono::NaiveDate::from_ymd_opt(2000, 1, 1).unwrap_or_default()
+}
+
+fn days_since_2000(d: chrono::NaiveDate) -> i32 {
+    i32::try_from((d - pg_epoch()).num_days()).unwrap_or(if d > pg_epoch() { i32::MAX } else { i32::MIN })
+}
+
+fn decode(found: String) -> Error {
+    Error::Decode(DecodeError {
+        column: None,
+        expected: "a value stormbreaker maps",
+        found,
+    })
+}
+
+fn read_row(row: &dbio_postgres::Row<'_>) -> Result<Row> {
+    let cols = row.columns();
+    let mut out = Vec::with_capacity(cols.len());
+    for (i, col) in cols.iter().enumerate() {
+        if row.raw(i).is_none() {
             out.push(Value::Null(ColumnType::Text));
             continue;
         }
-        let ty = raw.type_info().name().to_string();
-        let v = match ty.as_str() {
-            "BOOL" => Value::Bool(row.try_get(i).map_err(super::map_err)?),
-            "INT2" => Value::I16(row.try_get(i).map_err(super::map_err)?),
-            "INT4" => Value::I32(row.try_get(i).map_err(super::map_err)?),
-            "INT8" => Value::I64(row.try_get(i).map_err(super::map_err)?),
-            "FLOAT4" => Value::F32(row.try_get(i).map_err(super::map_err)?),
-            "FLOAT8" => Value::F64(row.try_get(i).map_err(super::map_err)?),
-            "TEXT" | "VARCHAR" | "BPCHAR" | "NAME" | "CHAR" => {
-                Value::Text(row.try_get_unchecked::<String, _>(i).map_err(super::map_err)?)
+        let ty = col.type_oid();
+        let v = match ty {
+            oid::BOOL => Value::Bool(row.get(i).map_err(map_err)?),
+            oid::INT2 => Value::I16(row.get(i).map_err(map_err)?),
+            oid::INT4 => Value::I32(row.get(i).map_err(map_err)?),
+            oid::INT8 => Value::I64(row.get(i).map_err(map_err)?),
+            oid::FLOAT4 => Value::F32(row.get(i).map_err(map_err)?),
+            oid::FLOAT8 => Value::F64(row.get(i).map_err(map_err)?),
+            oid::BYTEA => Value::Bytes(row.get(i).map_err(map_err)?),
+            oid::UUID => Value::Uuid(uuid::Uuid::from_bytes(row.get::<PgUuid, _>(i).map_err(map_err)?.0)),
+            oid::TIMESTAMPTZ | oid::TIMESTAMP => {
+                let us = row.get::<PgTimestamp, _>(i).map_err(map_err)?.unix_micros();
+                let t = chrono::DateTime::from_timestamp_micros(us)
+                    .ok_or_else(|| decode(format!("timestamp {us}us out of range in column {i}")))?;
+                if ty == oid::TIMESTAMPTZ {
+                    Value::Timestamp(t)
+                } else {
+                    Value::DateTime(t.naive_utc())
+                }
             }
-            "BYTEA" => Value::Bytes(row.try_get(i).map_err(super::map_err)?),
-            "UUID" => Value::Uuid(row.try_get(i).map_err(super::map_err)?),
-            "TIMESTAMPTZ" => Value::Timestamp(row.try_get(i).map_err(super::map_err)?),
-            "TIMESTAMP" => Value::DateTime(row.try_get(i).map_err(super::map_err)?),
-            "DATE" => Value::Date(row.try_get(i).map_err(super::map_err)?),
-            "JSON" | "JSONB" => Value::Json(
-                row.try_get::<sqlx::types::Json<serde_json::Value>, _>(i)
-                    .map_err(super::map_err)?
-                    .0,
-            ),
-            "NUMERIC" => Value::Decimal(row.try_get(i).map_err(super::map_err)?),
-            "VOID" => Value::Null(ColumnType::Text),
-            other => {
-                return Err(Error::Decode(DecodeError {
-                    column: None,
-                    expected: "a type stormbreaker maps",
-                    found: format!("PostgreSQL type {other} in column {i}"),
-                }))
+            oid::DATE => {
+                let d = row.get::<PgDate, _>(i).map_err(map_err)?.0;
+                let date = pg_epoch()
+                    .checked_add_signed(chrono::Duration::days(d.into()))
+                    .ok_or_else(|| decode(format!("date {d} out of range in column {i}")))?;
+                Value::Date(date)
             }
+            oid::JSON | oid::JSONB => {
+                let s: &str = row.get(i).map_err(map_err)?;
+                Value::Json(serde_json::from_str(s).map_err(|e| decode(format!("json in column {i}: {e}")))?)
+            }
+            oid::NUMERIC => {
+                let n: Numeric = row.get(i).map_err(map_err)?;
+                Value::Decimal(
+                    rust_decimal::Decimal::from_str(&n.0)
+                        .or_else(|_| rust_decimal::Decimal::from_scientific(&n.0))
+                        .map_err(|e| decode(format!("numeric {} in column {i}: {e}", n.0)))?,
+                )
+            }
+            // Text and everything else PostgreSQL can print.
+            _ => Value::Text(row.get(i).map_err(map_err)?),
         };
         out.push(v);
     }

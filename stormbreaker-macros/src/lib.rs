@@ -383,14 +383,10 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
         let fwd = |name: &str, mutable: bool| {
             let inner = format_ident!("__{}", name);
             let outer = format_ident!("{}", name);
-            let recv = if mutable {
-                quote!(&'a mut self)
-            } else {
-                quote!(&'a self)
-            };
+            let recv = if mutable { quote!(&mut self) } else { quote!(&self) };
             quote! {
-                fn #inner<'a, E: ::stormbreaker::Executor + ?::core::marker::Sized>(#recv, db: &'a E)
-                    -> impl ::core::future::Future<Output = ::stormbreaker::Result<()>> + ::core::marker::Send + 'a
+                fn #inner<E: ::stormbreaker::Executor + ?::core::marker::Sized>(#recv, db: &E)
+                    -> ::stormbreaker::Result<()>
                 {
                     <Self as ::stormbreaker::Hooks>::#outer(self, db)
                 }

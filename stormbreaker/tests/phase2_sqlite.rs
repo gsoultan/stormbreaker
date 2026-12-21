@@ -13,43 +13,39 @@ use stormbreaker::hooks::Hooked;
 use stormbreaker::migrate::{self, AutoOptions};
 use stormbreaker::prelude::*;
 
-async fn db() -> SqliteDb {
-    let db = SqliteDb::memory().await.unwrap();
-    migrate::auto(&db, MODELS, AutoOptions::default()).await.unwrap();
+fn db() -> SqliteDb {
+    let db = SqliteDb::memory().unwrap();
+    migrate::auto(&db, MODELS, AutoOptions::default()).unwrap();
     db
 }
 
-#[tokio::test]
-async fn phase2_behaviour() {
-    let db = db().await;
-    let plan = migrate::plan(&db, MODELS, &AutoOptions::default()).await.unwrap();
+#[test]
+fn phase2_behaviour() {
+    let db = db();
+    let plan = migrate::plan(&db, MODELS, &AutoOptions::default()).unwrap();
     assert!(
         plan.is_empty(),
         "partial indexes and foreign keys read back as declared:\n{}",
         plan.sql()
     );
-    shared(&db).await;
+    shared(&db);
 }
 
-#[tokio::test]
-async fn statement_hooks_see_everything_and_can_refuse() {
+#[test]
+fn statement_hooks_see_everything_and_can_refuse() {
     let c = counter();
-    let db = Hooked::new(db().await, c.clone());
-    author("h@x").insert(&db).await.unwrap();
-    Author::query().count(&db).await.unwrap();
+    let db = Hooked::new(db(), c.clone());
+    author("h@x").insert(&db).unwrap();
+    Author::query().count(&db).unwrap();
     assert_eq!(
         c.queries.load(Ordering::SeqCst),
         2,
         "insert ... RETURNING and the count"
     );
 
-    let tx = db.begin().await.unwrap();
-    Author::query()
-        .filter(Author::EMAIL.eq("h@x"))
-        .delete(&tx)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
+    let tx = db.begin().unwrap();
+    Author::query().filter(Author::EMAIL.eq("h@x")).delete(&tx).unwrap();
+    tx.commit().unwrap();
     assert_eq!(
         c.executes.load(Ordering::SeqCst),
         1,
@@ -57,27 +53,20 @@ async fn statement_hooks_see_everything_and_can_refuse() {
     );
 
     c.read_only.store(true, Ordering::SeqCst);
-    assert!(author("ro@x").insert(&db).await.is_err());
+    assert!(author("ro@x").insert(&db).is_err());
     c.read_only.store(false, Ordering::SeqCst);
-    assert_eq!(
-        Author::query()
-            .filter(Author::EMAIL.eq("ro@x"))
-            .count(&db)
-            .await
-            .unwrap(),
-        0
-    );
+    assert_eq!(Author::query().filter(Author::EMAIL.eq("ro@x")).count(&db).unwrap(), 0);
 }
 
-#[tokio::test]
-async fn row_locks_are_refused_on_sqlite() {
-    let db = db().await;
-    let err = Job::query().for_update().skip_locked().all(&db).await.unwrap_err();
+#[test]
+fn row_locks_are_refused_on_sqlite() {
+    let db = db();
+    let err = Job::query().for_update().skip_locked().all(&db).unwrap_err();
     assert!(matches!(err, stormbreaker::Error::Unsupported(_)), "{err}");
 }
 
-#[tokio::test]
-async fn adding_a_foreign_key_rebuilds_and_keeps_rows() {
+#[test]
+fn adding_a_foreign_key_rebuilds_and_keeps_rows() {
     mod before {
         use stormbreaker::prelude::*;
         #[derive(Model)]
@@ -89,36 +78,30 @@ async fn adding_a_foreign_key_rebuilds_and_keeps_rows() {
             pub title: String,
         }
     }
-    let db = SqliteDb::memory().await.unwrap();
-    migrate::auto(&db, &[Author::TABLE, before::Book::TABLE], AutoOptions::default())
-        .await
-        .unwrap();
+    let db = SqliteDb::memory().unwrap();
+    migrate::auto(&db, &[Author::TABLE, before::Book::TABLE], AutoOptions::default()).unwrap();
     let mut a = author("fk@x");
-    a.insert(&db).await.unwrap();
+    a.insert(&db).unwrap();
     before::Book {
         id: 0,
         author_id: a.id,
         title: "kept".into(),
     }
     .insert(&db)
-    .await
     .unwrap();
 
-    let plan = migrate::auto(&db, &[Author::TABLE, Book::TABLE, Audit::TABLE], AutoOptions::default())
-        .await
-        .unwrap();
+    let plan = migrate::auto(&db, &[Author::TABLE, Book::TABLE, Audit::TABLE], AutoOptions::default()).unwrap();
     assert!(
         plan.changes.iter().any(|c| c.kind == migrate::ChangeKind::RebuildTable),
         "{}",
         plan.sql()
     );
-    assert_eq!(Book::query().all(&db).await.unwrap()[0].title, "kept");
+    assert_eq!(Book::query().all(&db).unwrap()[0].title, "kept");
     assert!(migrate::plan(
         &db,
         &[Author::TABLE, Book::TABLE, Audit::TABLE],
         &AutoOptions::default().declared_only()
     )
-    .await
     .unwrap()
     .is_empty());
 }
