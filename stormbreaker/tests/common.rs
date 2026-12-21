@@ -84,7 +84,7 @@ pub struct Audit {
 }
 
 impl Hooks for Book {
-    async fn before_create<E: Executor + ?Sized>(&mut self, _db: &E) -> stormbreaker::Result<()> {
+    fn before_create<E: Executor + ?Sized>(&mut self, _db: &E) -> stormbreaker::Result<()> {
         if self.title.is_empty() {
             return Err(stormbreaker::Error::Unsupported("a book needs a title".into()));
         }
@@ -92,17 +92,16 @@ impl Hooks for Book {
         Ok(())
     }
 
-    async fn after_create<E: Executor + ?Sized>(&mut self, db: &E) -> stormbreaker::Result<()> {
+    fn after_create<E: Executor + ?Sized>(&mut self, db: &E) -> stormbreaker::Result<()> {
         // Writes through the caller's executor: inside its transaction.
         Audit {
             id: 0,
             what: format!("book {}", self.id),
         }
         .insert(db)
-        .await
     }
 
-    async fn after_find<E: Executor + ?Sized>(&mut self, _db: &E) -> stormbreaker::Result<()> {
+    fn after_find<E: Executor + ?Sized>(&mut self, _db: &E) -> stormbreaker::Result<()> {
         self.found = true;
         Ok(())
     }
@@ -148,18 +147,17 @@ pub fn counter() -> Arc<Counter> {
 
 /// The phase 2 behaviour every runtime engine shares. `db` must be migrated
 /// to MODELS and empty.
-pub async fn shared<DB: Database>(db: &DB) {
+pub fn shared<DB: Database>(db: &DB) {
     use stormbreaker::{ConstraintKind, Error, OnConflict};
 
     // Every new column type round-trips.
     let mut k = kinds();
-    k.insert(db).await.unwrap();
-    assert_eq!(Kinds::get(db, k.id).await.unwrap(), k);
+    k.insert(db).unwrap();
+    assert_eq!(Kinds::get(db, k.id).unwrap(), k);
     assert_eq!(
         Kinds::query()
             .filter(Kinds::DAY.lt(chrono::NaiveDate::from_ymd_opt(2000, 1, 1).unwrap()))
             .count(db)
-            .await
             .unwrap(),
         1
     );
@@ -167,36 +165,31 @@ pub async fn shared<DB: Database>(db: &DB) {
         Kinds::query()
             .filter(Kinds::AT.gt(k.at - chrono::Duration::seconds(1)))
             .count(db)
-            .await
             .unwrap(),
         1
     );
 
     // Upsert.
     let mut a = author("a@x");
-    assert!(a.upsert(db, OnConflict::columns([Author::EMAIL.any()])).await.unwrap());
+    assert!(a.upsert(db, OnConflict::columns([Author::EMAIL.any()])).unwrap());
     let mut again = author("a@x");
     again.name = "renamed".into();
     assert!(
-        !again
-            .upsert(db, OnConflict::columns([Author::EMAIL.any()]))
-            .await
-            .unwrap(),
+        !again.upsert(db, OnConflict::columns([Author::EMAIL.any()])).unwrap(),
         "do nothing"
     );
-    assert_eq!(Author::get(db, a.id).await.unwrap().name, "n");
+    assert_eq!(Author::get(db, a.id).unwrap().name, "n");
     assert!(again
         .upsert(
             db,
             OnConflict::columns([Author::EMAIL.any()]).update([Author::NAME.any()])
         )
-        .await
         .unwrap());
     assert_eq!(again.id, a.id, "the conflicting row's key comes back");
-    assert_eq!(Author::get(db, a.id).await.unwrap().name, "renamed");
+    assert_eq!(Author::get(db, a.id).unwrap().name, "renamed");
     assert!(
         matches!(
-            author("z").upsert(db, OnConflict::columns([Author::NAME.any()])).await,
+            author("z").upsert(db, OnConflict::columns([Author::NAME.any()])),
             Err(Error::Unsupported(_))
         ),
         "a non-unique column is not a conflict target"
@@ -204,25 +197,25 @@ pub async fn shared<DB: Database>(db: &DB) {
 
     // Bulk insert, keys written back in order.
     let mut many: Vec<Author> = (0..5).map(|i| author(&format!("m{i}@x"))).collect();
-    Author::insert_many(&mut many, db).await.unwrap();
+    Author::insert_many(&mut many, db).unwrap();
     for m in &many {
-        assert_eq!(Author::get(db, m.id).await.unwrap().email, m.email);
+        assert_eq!(Author::get(db, m.id).unwrap().email, m.email);
     }
 
     // Lifecycle hooks, in the caller's transaction.
-    let tx = db.begin().await.unwrap();
+    let tx = db.begin().unwrap();
     let mut b = Book {
         id: 0,
         author_id: a.id,
         title: "  Dune ".into(),
         found: false,
     };
-    b.insert(&tx).await.unwrap();
+    b.insert(&tx).unwrap();
     assert_eq!(b.title, "Dune");
-    assert_eq!(Audit::query().count(&tx).await.unwrap(), 1);
-    tx.rollback().await.unwrap();
+    assert_eq!(Audit::query().count(&tx).unwrap(), 1);
+    tx.rollback().unwrap();
     assert_eq!(
-        Audit::query().count(db).await.unwrap(),
+        Audit::query().count(db).unwrap(),
         0,
         "the hook's write rolled back with the insert"
     );
@@ -233,22 +226,17 @@ pub async fn shared<DB: Database>(db: &DB) {
         found: false
     }
     .insert(db)
-    .await
     .is_err());
-    assert_eq!(
-        Book::query().count(db).await.unwrap(),
-        0,
-        "before_create stopped the write"
-    );
+    assert_eq!(Book::query().count(db).unwrap(), 0, "before_create stopped the write");
     let mut b = Book {
         id: 0,
         author_id: a.id,
         title: "Emma".into(),
         found: false,
     };
-    b.insert(db).await.unwrap();
-    assert!(Book::get(db, b.id).await.unwrap().found, "after_find ran");
-    assert!(Book::query().all(db).await.unwrap().iter().all(|b| b.found));
+    b.insert(db).unwrap();
+    assert!(Book::get(db, b.id).unwrap().found, "after_find ran");
+    assert!(Book::query().all(db).unwrap().iter().all(|b| b.found));
 
     // Foreign keys are enforced and cascade.
     match (Book {
@@ -258,7 +246,6 @@ pub async fn shared<DB: Database>(db: &DB) {
         found: false,
     })
     .insert(db)
-    .await
     {
         Err(Error::Constraint(e)) => assert_eq!(e.kind, ConstraintKind::ForeignKey),
         other => panic!("expected a foreign key violation, got {other:?}"),
@@ -266,53 +253,34 @@ pub async fn shared<DB: Database>(db: &DB) {
 
     // Soft delete.
     let mut s = author("soft@x");
-    s.insert(db).await.unwrap();
-    assert_eq!(s.delete(db).await.unwrap(), 1);
-    assert!(
-        Author::find(db, s.id).await.unwrap().is_none(),
-        "a deleted row is not found"
-    );
-    assert_eq!(
-        Author::query()
-            .filter(Author::EMAIL.eq("soft@x"))
-            .count(db)
-            .await
-            .unwrap(),
-        0
-    );
-    let gone = Author::query().only_deleted().all(db).await.unwrap();
+    s.insert(db).unwrap();
+    assert_eq!(s.delete(db).unwrap(), 1);
+    assert!(Author::find(db, s.id).unwrap().is_none(), "a deleted row is not found");
+    assert_eq!(Author::query().filter(Author::EMAIL.eq("soft@x")).count(db).unwrap(), 0);
+    let gone = Author::query().only_deleted().all(db).unwrap();
     assert_eq!(gone.len(), 1);
     assert!(gone[0].deleted_at.is_some());
     // The unique index covers live rows only, so the email is free again.
     let mut s2 = author("soft@x");
-    s2.insert(db).await.unwrap();
+    s2.insert(db).unwrap();
     assert_eq!(
         Author::query()
             .with_deleted()
             .filter(Author::EMAIL.eq("soft@x"))
             .count(db)
-            .await
             .unwrap(),
         2
     );
-    s2.force_delete(db).await.unwrap();
-    assert_eq!(s.restore(db).await.unwrap(), 1);
-    assert!(Author::find(db, s.id).await.unwrap().is_some());
+    s2.force_delete(db).unwrap();
+    assert_eq!(s.restore(db).unwrap(), 1);
+    assert!(Author::find(db, s.id).unwrap().is_some());
     // A set-based delete is soft too; force_delete is not.
-    assert_eq!(
-        Author::query()
-            .filter(Author::EMAIL.like("m%"))
-            .delete(db)
-            .await
-            .unwrap(),
-        5
-    );
+    assert_eq!(Author::query().filter(Author::EMAIL.like("m%")).delete(db).unwrap(), 5);
     assert_eq!(
         Author::query()
             .with_deleted()
             .filter(Author::EMAIL.like("m%"))
             .count(db)
-            .await
             .unwrap(),
         5
     );
@@ -321,11 +289,10 @@ pub async fn shared<DB: Database>(db: &DB) {
             .with_deleted()
             .filter(Author::EMAIL.like("m%"))
             .force_delete(db)
-            .await
             .unwrap(),
         5
     );
     // Cascade: removing an author removes their books.
-    assert_eq!(a.force_delete(db).await.unwrap(), 1);
-    assert_eq!(Book::query().count(db).await.unwrap(), 0);
+    assert_eq!(a.force_delete(db).unwrap(), 1);
+    assert_eq!(Book::query().count(db).unwrap(), 0);
 }

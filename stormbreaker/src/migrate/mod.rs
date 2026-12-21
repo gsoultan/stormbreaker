@@ -198,40 +198,40 @@ impl fmt::Display for DestructiveError {
 
 /// The steps that would bring the database to the models, without applying
 /// them.
-pub async fn plan<E>(db: &E, models: &[&'static TableDef], opts: &AutoOptions) -> Result<Plan>
+pub fn plan<E>(db: &E, models: &[&'static TableDef], opts: &AutoOptions) -> Result<Plan>
 where
     E: Executor + ?Sized,
     E::Dialect: Introspect,
 {
-    let live = <E::Dialect as Introspect>::tables(db).await?;
+    let live = <E::Dialect as Introspect>::tables(db)?;
     let want: Vec<_> = models.iter().map(|t| t.to_table()).collect();
     Ok(diff::<E::Dialect>(&want, &live, opts.declared_only))
 }
 
 /// Brings the database to the models, in one transaction. See the module
 /// documentation for what it refuses and why.
-pub async fn auto<DB>(db: &DB, models: &[&'static TableDef], opts: AutoOptions) -> Result<Plan>
+pub fn auto<DB>(db: &DB, models: &[&'static TableDef], opts: AutoOptions) -> Result<Plan>
 where
     DB: Database,
     DB::Dialect: Introspect,
 {
-    let tx = db.begin().await?;
+    let tx = db.begin()?;
     if let Some(lock) = <DB::Dialect as Dialect>::migration_lock() {
-        tx.query(lock, &[]).await?;
+        tx.query(lock, &[])?;
     }
-    let plan = plan(&tx, models, &opts).await?;
+    let plan = plan(&tx, models, &opts)?;
     let refused = opts.refused(&plan);
     if !refused.is_empty() {
-        tx.rollback().await?;
+        tx.rollback()?;
         return Err(Error::Destructive(DestructiveError { plan, refused }));
     }
     for c in &plan.changes {
         for st in &c.statements {
             // Any failure drops the transaction, which rolls it back.
-            tx.execute(st, &[]).await?;
+            tx.execute(st, &[])?;
         }
     }
-    <DB::Dialect as Introspect>::before_commit(&tx).await?;
-    tx.commit().await?;
+    <DB::Dialect as Introspect>::before_commit(&tx)?;
+    tx.commit()?;
     Ok(plan)
 }

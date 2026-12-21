@@ -14,7 +14,7 @@
 //!     }
 //! }
 //!
-//! # async fn f(db: stormbreaker::driver::sqlite::SqliteDb) {
+//! # fn f(db: stormbreaker::driver::sqlite::SqliteDb) {
 //! let db = Hooked::new(db, Arc::new(Log));
 //! # }
 //! ```
@@ -26,7 +26,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::error::Result;
-use crate::executor::{BoxFuture, Database, Executor, Transaction};
+use crate::executor::{Database, Executor, Transaction};
 use crate::value::{Row, Value};
 
 /// Which port method a statement went through.
@@ -105,15 +105,15 @@ impl<E> std::fmt::Debug for Hooked<E> {
     }
 }
 
-async fn around<T>(
+fn around<T>(
     hooks: &dyn StatementHooks,
     s: Statement<'_>,
     count: impl Fn(&T) -> u64,
-    run: impl std::future::Future<Output = Result<T>>,
+    run: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
     hooks.before(&s)?;
     let start = Instant::now();
-    let r = run.await;
+    let r = run();
     let o = Outcome {
         duration: start.elapsed(),
         rows: r.as_ref().ok().map(&count),
@@ -126,8 +126,8 @@ async fn around<T>(
 impl<E: Executor> Executor for Hooked<E> {
     type Dialect = E::Dialect;
 
-    fn query<'a>(&'a self, sql: &'a str, args: &'a [Value]) -> BoxFuture<'a, Result<Vec<Row>>> {
-        Box::pin(around(
+    fn query(&self, sql: &str, args: &[Value]) -> Result<Vec<Row>> {
+        around(
             &*self.hooks,
             Statement {
                 kind: Kind::Query,
@@ -135,12 +135,12 @@ impl<E: Executor> Executor for Hooked<E> {
                 args,
             },
             |rows: &Vec<Row>| rows.len() as u64,
-            self.inner.query(sql, args),
-        ))
+            || self.inner.query(sql, args),
+        )
     }
 
-    fn execute<'a>(&'a self, sql: &'a str, args: &'a [Value]) -> BoxFuture<'a, Result<u64>> {
-        Box::pin(around(
+    fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {
+        around(
             &*self.hooks,
             Statement {
                 kind: Kind::Execute,
@@ -148,30 +148,28 @@ impl<E: Executor> Executor for Hooked<E> {
                 args,
             },
             |n: &u64| *n,
-            self.inner.execute(sql, args),
-        ))
+            || self.inner.execute(sql, args),
+        )
     }
 }
 
 impl<E: Database> Database for Hooked<E> {
     type Tx = Hooked<E::Tx>;
 
-    fn begin(&self) -> BoxFuture<'_, Result<Self::Tx>> {
-        Box::pin(async move {
-            Ok(Hooked {
-                inner: self.inner.begin().await?,
-                hooks: self.hooks.clone(),
-            })
+    fn begin(&self) -> Result<Self::Tx> {
+        Ok(Hooked {
+            inner: self.inner.begin()?,
+            hooks: self.hooks.clone(),
         })
     }
 }
 
 impl<T: Transaction> Transaction for Hooked<T> {
-    fn commit(self) -> BoxFuture<'static, Result<()>> {
+    fn commit(self) -> Result<()> {
         self.inner.commit()
     }
 
-    fn rollback(self) -> BoxFuture<'static, Result<()>> {
+    fn rollback(self) -> Result<()> {
         self.inner.rollback()
     }
 }

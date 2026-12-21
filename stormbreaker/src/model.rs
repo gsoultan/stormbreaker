@@ -1,6 +1,5 @@
 //! Models, the typed CRUD every model gets, and lifecycle hooks.
 
-use std::future::Future;
 use std::hash::{Hash, Hasher};
 
 use crate::cache;
@@ -36,47 +35,32 @@ pub trait Model: Sized + Send + Sync + 'static {
     // otherwise they are these no-ops, which compile to nothing.
 
     #[doc(hidden)]
-    fn __before_create<'a, E: Executor + ?Sized>(
-        &'a mut self,
-        _db: &'a E,
-    ) -> impl Future<Output = Result<()>> + Send + 'a {
-        async { Ok(()) }
+    fn __before_create<E: Executor + ?Sized>(&mut self, _db: &E) -> Result<()> {
+        Ok(())
     }
     #[doc(hidden)]
-    fn __after_create<'a, E: Executor + ?Sized>(
-        &'a mut self,
-        _db: &'a E,
-    ) -> impl Future<Output = Result<()>> + Send + 'a {
-        async { Ok(()) }
+    fn __after_create<E: Executor + ?Sized>(&mut self, _db: &E) -> Result<()> {
+        Ok(())
     }
     #[doc(hidden)]
-    fn __before_update<'a, E: Executor + ?Sized>(
-        &'a mut self,
-        _db: &'a E,
-    ) -> impl Future<Output = Result<()>> + Send + 'a {
-        async { Ok(()) }
+    fn __before_update<E: Executor + ?Sized>(&mut self, _db: &E) -> Result<()> {
+        Ok(())
     }
     #[doc(hidden)]
-    fn __after_update<'a, E: Executor + ?Sized>(
-        &'a mut self,
-        _db: &'a E,
-    ) -> impl Future<Output = Result<()>> + Send + 'a {
-        async { Ok(()) }
+    fn __after_update<E: Executor + ?Sized>(&mut self, _db: &E) -> Result<()> {
+        Ok(())
     }
     #[doc(hidden)]
-    fn __before_delete<'a, E: Executor + ?Sized>(&'a self, _db: &'a E) -> impl Future<Output = Result<()>> + Send + 'a {
-        async { Ok(()) }
+    fn __before_delete<E: Executor + ?Sized>(&self, _db: &E) -> Result<()> {
+        Ok(())
     }
     #[doc(hidden)]
-    fn __after_delete<'a, E: Executor + ?Sized>(&'a self, _db: &'a E) -> impl Future<Output = Result<()>> + Send + 'a {
-        async { Ok(()) }
+    fn __after_delete<E: Executor + ?Sized>(&self, _db: &E) -> Result<()> {
+        Ok(())
     }
     #[doc(hidden)]
-    fn __after_find<'a, E: Executor + ?Sized>(
-        &'a mut self,
-        _db: &'a E,
-    ) -> impl Future<Output = Result<()>> + Send + 'a {
-        async { Ok(()) }
+    fn __after_find<E: Executor + ?Sized>(&mut self, _db: &E) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -95,7 +79,7 @@ pub trait Model: Sized + Send + Sync + 'static {
 /// struct Article { #[storm(primary_key, auto_increment)] id: i64, slug: String }
 ///
 /// impl Hooks for Article {
-///     async fn before_create<E: Executor + ?Sized>(&mut self, _db: &E) -> Result<()> {
+///     fn before_create<E: Executor + ?Sized>(&mut self, _db: &E) -> Result<()> {
 ///         self.slug = self.slug.to_lowercase();
 ///         Ok(())
 ///     }
@@ -108,26 +92,26 @@ pub trait Model: Sized + Send + Sync + 'static {
 /// `after_delete`; `find`, `get`, `all` and `first` run `after_find` on each
 /// row. Set-based `Select::update`/`delete` run none: they have no rows.
 pub trait Hooks: Model {
-    fn before_create<E: Executor + ?Sized>(&mut self, _db: &E) -> impl Future<Output = Result<()>> + Send {
-        async { Ok(()) }
+    fn before_create<E: Executor + ?Sized>(&mut self, _db: &E) -> Result<()> {
+        Ok(())
     }
-    fn after_create<E: Executor + ?Sized>(&mut self, _db: &E) -> impl Future<Output = Result<()>> + Send {
-        async { Ok(()) }
+    fn after_create<E: Executor + ?Sized>(&mut self, _db: &E) -> Result<()> {
+        Ok(())
     }
-    fn before_update<E: Executor + ?Sized>(&mut self, _db: &E) -> impl Future<Output = Result<()>> + Send {
-        async { Ok(()) }
+    fn before_update<E: Executor + ?Sized>(&mut self, _db: &E) -> Result<()> {
+        Ok(())
     }
-    fn after_update<E: Executor + ?Sized>(&mut self, _db: &E) -> impl Future<Output = Result<()>> + Send {
-        async { Ok(()) }
+    fn after_update<E: Executor + ?Sized>(&mut self, _db: &E) -> Result<()> {
+        Ok(())
     }
-    fn before_delete<E: Executor + ?Sized>(&self, _db: &E) -> impl Future<Output = Result<()>> + Send {
-        async { Ok(()) }
+    fn before_delete<E: Executor + ?Sized>(&self, _db: &E) -> Result<()> {
+        Ok(())
     }
-    fn after_delete<E: Executor + ?Sized>(&self, _db: &E) -> impl Future<Output = Result<()>> + Send {
-        async { Ok(()) }
+    fn after_delete<E: Executor + ?Sized>(&self, _db: &E) -> Result<()> {
+        Ok(())
     }
-    fn after_find<E: Executor + ?Sized>(&mut self, _db: &E) -> impl Future<Output = Result<()>> + Send {
-        async { Ok(()) }
+    fn after_find<E: Executor + ?Sized>(&mut self, _db: &E) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -308,49 +292,36 @@ impl<M: Model> OnConflict<M> {
 /// [`Model`].
 pub trait Crud: Model {
     /// Inserts the row. A database-generated key is written back.
-    fn insert<'a, E: Executor + ?Sized>(&'a mut self, db: &'a E) -> impl Future<Output = Result<()>> + Send + 'a;
+    fn insert<E: Executor + ?Sized>(&mut self, db: &E) -> Result<()>;
 
     /// Inserts rows in as few statements as the engine's parameter limit
     /// allows, writing generated keys back in order.
-    fn insert_many<'a, E: Executor + ?Sized>(
-        rows: &'a mut [Self],
-        db: &'a E,
-    ) -> impl Future<Output = Result<()>> + Send + 'a;
+    fn insert_many<E: Executor + ?Sized>(rows: &mut [Self], db: &E) -> Result<()>;
 
     /// Inserts the row, or on a conflict does what `on` says. Returns
     /// whether a row was written: `false` means a do-nothing conflict.
-    fn upsert<'a, E: Executor + ?Sized>(
-        &'a mut self,
-        db: &'a E,
-        on: OnConflict<Self>,
-    ) -> impl Future<Output = Result<bool>> + Send + 'a;
+    fn upsert<E: Executor + ?Sized>(&mut self, db: &E, on: OnConflict<Self>) -> Result<bool>;
 
     /// Updates every non-key column of the row with this key. Returns the
     /// number of rows changed: zero means no row had the key.
-    fn update<'a, E: Executor + ?Sized>(&'a mut self, db: &'a E) -> impl Future<Output = Result<u64>> + Send + 'a;
+    fn update<E: Executor + ?Sized>(&mut self, db: &E) -> Result<u64>;
 
     /// Deletes the row with this key — on a soft-delete table, marks it
     /// deleted.
-    fn delete<'a, E: Executor + ?Sized>(&'a self, db: &'a E) -> impl Future<Output = Result<u64>> + Send + 'a;
+    fn delete<E: Executor + ?Sized>(&self, db: &E) -> Result<u64>;
 
     /// Removes the row for good, soft-delete table or not.
-    fn force_delete<'a, E: Executor + ?Sized>(&'a self, db: &'a E) -> impl Future<Output = Result<u64>> + Send + 'a;
+    fn force_delete<E: Executor + ?Sized>(&self, db: &E) -> Result<u64>;
 
     /// Clears the soft-delete marker of the row with this key.
-    fn restore<'a, E: Executor + ?Sized>(&'a self, db: &'a E) -> impl Future<Output = Result<u64>> + Send + 'a;
+    fn restore<E: Executor + ?Sized>(&self, db: &E) -> Result<u64>;
 
     /// Finds the row with this key. A soft-deleted row is not found.
-    fn find<'a, E: Executor + ?Sized, K: SqlType + Send + 'a>(
-        db: &'a E,
-        key: K,
-    ) -> impl Future<Output = Result<Option<Self>>> + Send + 'a;
+    fn find<E: Executor + ?Sized, K: SqlType>(db: &E, key: K) -> Result<Option<Self>>;
 
     /// Finds the row with this key, or returns [`Error::NotFound`].
-    fn get<'a, E: Executor + ?Sized, K: SqlType + Send + 'a>(
-        db: &'a E,
-        key: K,
-    ) -> impl Future<Output = Result<Self>> + Send + 'a {
-        async move { Self::find(db, key).await?.ok_or(Error::NotFound) }
+    fn get<E: Executor + ?Sized, K: SqlType>(db: &E, key: K) -> Result<Self> {
+        Self::find(db, key)?.ok_or(Error::NotFound)
     }
 }
 
@@ -378,222 +349,193 @@ fn by_key<M: Model, D: Dialect>(head: &str, kname: &str, soft: Option<bool>) -> 
 /// stormbreaker targets (SQLite's default is 32766, PostgreSQL's 65535).
 const MAX_PARAMS: usize = 32_000;
 
-// The futures are written out so their `Send` bound is part of the contract.
-#[allow(clippy::manual_async_fn)]
 impl<M: Model> Crud for M {
-    fn insert<'a, E: Executor + ?Sized>(&'a mut self, db: &'a E) -> impl Future<Output = Result<()>> + Send + 'a {
-        async move {
-            let auto = needs_returning::<M, E::Dialect>()?;
-            self.__before_create(db).await?;
-            let sql = cache::sql_for::<M, E::Dialect>(shape(&Stmt::Insert(1)), || {
-                let mut s = insert_head::<E::Dialect>(M::TABLE, 1);
+    fn insert<E: Executor + ?Sized>(&mut self, db: &E) -> Result<()> {
+        let auto = needs_returning::<M, E::Dialect>()?;
+        self.__before_create(db)?;
+        let sql = cache::sql_for::<M, E::Dialect>(shape(&Stmt::Insert(1)), || {
+            let mut s = insert_head::<E::Dialect>(M::TABLE, 1);
+            returning::<E::Dialect>(&mut s, M::TABLE);
+            s
+        });
+        let args = insert_args(self);
+        if auto {
+            let mut rows = db.query(&sql, &args)?;
+            let key = rows.pop().and_then(|r| r.into_iter().next()).ok_or(Error::NotFound)?;
+            self.set_generated_key(key)?;
+        } else {
+            db.execute(&sql, &args)?;
+        }
+        self.__after_create(db)
+    }
+
+    fn insert_many<E: Executor + ?Sized>(rows: &mut [Self], db: &E) -> Result<()> {
+        let auto = needs_returning::<M, E::Dialect>()?;
+        for r in rows.iter_mut() {
+            r.__before_create(db)?;
+        }
+        let per_row = M::TABLE.columns.iter().filter(|c| !c.auto_increment).count().max(1);
+        let chunk = (MAX_PARAMS / per_row).clamp(1, 1000);
+        for part in rows.chunks_mut(chunk) {
+            let sql = cache::sql_for::<M, E::Dialect>(shape(&Stmt::Insert(part.len())), || {
+                let mut s = insert_head::<E::Dialect>(M::TABLE, part.len());
                 returning::<E::Dialect>(&mut s, M::TABLE);
                 s
             });
-            let args = insert_args(self);
+            let args: Vec<Value> = part.iter().flat_map(insert_args).collect();
             if auto {
-                let mut rows = db.query(&sql, &args).await?;
-                let key = rows.pop().and_then(|r| r.into_iter().next()).ok_or(Error::NotFound)?;
-                self.set_generated_key(key)?;
-            } else {
-                db.execute(&sql, &args).await?;
-            }
-            self.__after_create(db).await
-        }
-    }
-
-    fn insert_many<'a, E: Executor + ?Sized>(
-        rows: &'a mut [Self],
-        db: &'a E,
-    ) -> impl Future<Output = Result<()>> + Send + 'a {
-        async move {
-            let auto = needs_returning::<M, E::Dialect>()?;
-            for r in rows.iter_mut() {
-                r.__before_create(db).await?;
-            }
-            let per_row = M::TABLE.columns.iter().filter(|c| !c.auto_increment).count().max(1);
-            let chunk = (MAX_PARAMS / per_row).clamp(1, 1000);
-            for part in rows.chunks_mut(chunk) {
-                let sql = cache::sql_for::<M, E::Dialect>(shape(&Stmt::Insert(part.len())), || {
-                    let mut s = insert_head::<E::Dialect>(M::TABLE, part.len());
-                    returning::<E::Dialect>(&mut s, M::TABLE);
-                    s
-                });
-                let args: Vec<Value> = part.iter().flat_map(insert_args).collect();
-                if auto {
-                    // A multi-row VALUES list returns its keys in row order
-                    // on both PostgreSQL and SQLite.
-                    let keys = db.query(&sql, &args).await?;
-                    if keys.len() != part.len() {
-                        return Err(Error::Unsupported(format!(
-                            "insert returned {} keys for {} rows",
-                            keys.len(),
-                            part.len()
-                        )));
-                    }
-                    for (r, k) in part.iter_mut().zip(keys) {
-                        r.set_generated_key(k.into_iter().next().ok_or(Error::NotFound)?)?;
-                    }
-                } else {
-                    db.execute(&sql, &args).await?;
+                // A multi-row VALUES list returns its keys in row order
+                // on both PostgreSQL and SQLite.
+                let keys = db.query(&sql, &args)?;
+                if keys.len() != part.len() {
+                    return Err(Error::Unsupported(format!(
+                        "insert returned {} keys for {} rows",
+                        keys.len(),
+                        part.len()
+                    )));
                 }
-            }
-            for r in rows.iter_mut() {
-                r.__after_create(db).await?;
-            }
-            Ok(())
-        }
-    }
-
-    fn upsert<'a, E: Executor + ?Sized>(
-        &'a mut self,
-        db: &'a E,
-        on: OnConflict<Self>,
-    ) -> impl Future<Output = Result<bool>> + Send + 'a {
-        async move {
-            let auto = needs_returning::<M, E::Dialect>()?;
-            let predicate = on.index()?;
-            self.__before_create(db).await?;
-            let t = M::TABLE;
-            let sql =
-                cache::sql_for::<M, E::Dialect>(shape(&Stmt::Upsert(on.target.clone(), on.update.clone())), || {
-                    let mut s = insert_head::<E::Dialect>(t, 1);
-                    let target: Vec<&str> = on.target.iter().map(|i| t.columns[*i].name).collect();
-                    let update: Vec<&str> = on.update.iter().map(|i| t.columns[*i].name).collect();
-                    <E::Dialect as Dialect>::on_conflict(&mut s, &target, predicate.as_deref(), &update);
-                    returning::<E::Dialect>(&mut s, t);
-                    s
-                });
-            let args = insert_args(self);
-            let written = if auto {
-                // DO NOTHING on a conflict returns no row.
-                match db.query(&sql, &args).await?.pop().and_then(|r| r.into_iter().next()) {
-                    Some(key) => {
-                        self.set_generated_key(key)?;
-                        true
-                    }
-                    None => false,
+                for (r, k) in part.iter_mut().zip(keys) {
+                    r.set_generated_key(k.into_iter().next().ok_or(Error::NotFound)?)?;
                 }
             } else {
-                db.execute(&sql, &args).await? > 0
-            };
-            if written {
-                self.__after_create(db).await?;
+                db.execute(&sql, &args)?;
             }
-            Ok(written)
         }
+        for r in rows.iter_mut() {
+            r.__after_create(db)?;
+        }
+        Ok(())
     }
 
-    fn update<'a, E: Executor + ?Sized>(&'a mut self, db: &'a E) -> impl Future<Output = Result<u64>> + Send + 'a {
-        async move {
-            let (ki, kname) = key_of::<M>()?;
-            self.__before_update(db).await?;
-            let t = M::TABLE;
-            let sql = cache::sql_for::<M, E::Dialect>(shape(&Stmt::UpdateByKey), || {
-                let mut s = String::from("UPDATE ");
-                <E::Dialect as Dialect>::quote(&mut s, t.name);
-                s.push_str(" SET ");
-                let mut n = 0;
-                for (i, c) in t.columns.iter().enumerate() {
-                    if i == ki {
-                        continue;
-                    }
-                    if n > 0 {
-                        s.push_str(", ");
-                    }
-                    n += 1;
-                    <E::Dialect as Dialect>::quote(&mut s, c.name);
-                    s.push_str(" = ");
-                    <E::Dialect as Dialect>::placeholder(&mut s, n);
+    fn upsert<E: Executor + ?Sized>(&mut self, db: &E, on: OnConflict<Self>) -> Result<bool> {
+        let auto = needs_returning::<M, E::Dialect>()?;
+        let predicate = on.index()?;
+        self.__before_create(db)?;
+        let t = M::TABLE;
+        let sql = cache::sql_for::<M, E::Dialect>(shape(&Stmt::Upsert(on.target.clone(), on.update.clone())), || {
+            let mut s = insert_head::<E::Dialect>(t, 1);
+            let target: Vec<&str> = on.target.iter().map(|i| t.columns[*i].name).collect();
+            let update: Vec<&str> = on.update.iter().map(|i| t.columns[*i].name).collect();
+            <E::Dialect as Dialect>::on_conflict(&mut s, &target, predicate.as_deref(), &update);
+            returning::<E::Dialect>(&mut s, t);
+            s
+        });
+        let args = insert_args(self);
+        let written = if auto {
+            // DO NOTHING on a conflict returns no row.
+            match db.query(&sql, &args)?.pop().and_then(|r| r.into_iter().next()) {
+                Some(key) => {
+                    self.set_generated_key(key)?;
+                    true
                 }
-                s.push_str(" WHERE ");
-                <E::Dialect as Dialect>::quote(&mut s, kname);
-                s.push_str(" = ");
-                <E::Dialect as Dialect>::placeholder(&mut s, n + 1);
-                s
-            });
-            let mut vals = self.to_values();
-            let key = vals.remove(ki);
-            vals.push(key);
-            let n = db.execute(&sql, &vals).await?;
-            self.__after_update(db).await?;
-            Ok(n)
-        }
-    }
-
-    fn delete<'a, E: Executor + ?Sized>(&'a self, db: &'a E) -> impl Future<Output = Result<u64>> + Send + 'a {
-        async move {
-            if M::TABLE.soft_delete().is_none() {
-                return self.force_delete(db).await;
+                None => false,
             }
-            let (ki, kname) = key_of::<M>()?;
-            self.__before_delete(db).await?;
-            let sql = cache::sql_for::<M, E::Dialect>(shape(&Stmt::SoftDeleteByKey), || {
-                by_key::<M, E::Dialect>("UPDATE ", kname, Some(true))
-            });
-            let n = db.execute(&sql, &[self.to_values().swap_remove(ki)]).await?;
-            self.__after_delete(db).await?;
-            Ok(n)
+        } else {
+            db.execute(&sql, &args)? > 0
+        };
+        if written {
+            self.__after_create(db)?;
         }
+        Ok(written)
     }
 
-    fn force_delete<'a, E: Executor + ?Sized>(&'a self, db: &'a E) -> impl Future<Output = Result<u64>> + Send + 'a {
-        async move {
-            let (ki, kname) = key_of::<M>()?;
-            self.__before_delete(db).await?;
-            let sql = cache::sql_for::<M, E::Dialect>(shape(&Stmt::DeleteByKey), || {
-                by_key::<M, E::Dialect>("DELETE FROM ", kname, None)
-            });
-            let n = db.execute(&sql, &[self.to_values().swap_remove(ki)]).await?;
-            self.__after_delete(db).await?;
-            Ok(n)
-        }
-    }
-
-    fn restore<'a, E: Executor + ?Sized>(&'a self, db: &'a E) -> impl Future<Output = Result<u64>> + Send + 'a {
-        async move {
-            if M::TABLE.soft_delete().is_none() {
-                return Err(Error::Unsupported(format!(
-                    "{} has no soft_delete column",
-                    M::TABLE.name
-                )));
-            }
-            let (ki, kname) = key_of::<M>()?;
-            let sql = cache::sql_for::<M, E::Dialect>(shape(&Stmt::RestoreByKey), || {
-                by_key::<M, E::Dialect>("UPDATE ", kname, Some(false))
-            });
-            db.execute(&sql, &[self.to_values().swap_remove(ki)]).await
-        }
-    }
-
-    fn find<'a, E: Executor + ?Sized, K: SqlType + Send + 'a>(
-        db: &'a E,
-        key: K,
-    ) -> impl Future<Output = Result<Option<Self>>> + Send + 'a {
-        async move {
-            let (_, kname) = key_of::<M>()?;
-            let sql = cache::sql_for::<M, E::Dialect>(shape(&Stmt::FindByKey), || {
-                let mut s = String::from("SELECT ");
-                select_list::<E::Dialect>(&mut s, M::TABLE);
-                s.push_str(" FROM ");
-                <E::Dialect as Dialect>::quote(&mut s, M::TABLE.name);
-                s.push_str(" WHERE ");
-                <E::Dialect as Dialect>::quote(&mut s, kname);
-                s.push_str(" = ");
-                <E::Dialect as Dialect>::placeholder(&mut s, 1);
-                if let Some(c) = M::TABLE.soft_delete() {
-                    s.push_str(" AND ");
-                    <E::Dialect as Dialect>::quote(&mut s, c.name);
-                    s.push_str(" IS NULL");
+    fn update<E: Executor + ?Sized>(&mut self, db: &E) -> Result<u64> {
+        let (ki, kname) = key_of::<M>()?;
+        self.__before_update(db)?;
+        let t = M::TABLE;
+        let sql = cache::sql_for::<M, E::Dialect>(shape(&Stmt::UpdateByKey), || {
+            let mut s = String::from("UPDATE ");
+            <E::Dialect as Dialect>::quote(&mut s, t.name);
+            s.push_str(" SET ");
+            let mut n = 0;
+            for (i, c) in t.columns.iter().enumerate() {
+                if i == ki {
+                    continue;
                 }
-                s
-            });
-            let rows = db.query(&sql, &[key.to_value()]).await?;
-            let mut found = rows.into_iter().next().map(M::from_row).transpose()?;
-            if let Some(m) = &mut found {
-                m.__after_find(db).await?;
+                if n > 0 {
+                    s.push_str(", ");
+                }
+                n += 1;
+                <E::Dialect as Dialect>::quote(&mut s, c.name);
+                s.push_str(" = ");
+                <E::Dialect as Dialect>::placeholder(&mut s, n);
             }
-            Ok(found)
+            s.push_str(" WHERE ");
+            <E::Dialect as Dialect>::quote(&mut s, kname);
+            s.push_str(" = ");
+            <E::Dialect as Dialect>::placeholder(&mut s, n + 1);
+            s
+        });
+        let mut vals = self.to_values();
+        let key = vals.remove(ki);
+        vals.push(key);
+        let n = db.execute(&sql, &vals)?;
+        self.__after_update(db)?;
+        Ok(n)
+    }
+
+    fn delete<E: Executor + ?Sized>(&self, db: &E) -> Result<u64> {
+        if M::TABLE.soft_delete().is_none() {
+            return self.force_delete(db);
         }
+        let (ki, kname) = key_of::<M>()?;
+        self.__before_delete(db)?;
+        let sql = cache::sql_for::<M, E::Dialect>(shape(&Stmt::SoftDeleteByKey), || {
+            by_key::<M, E::Dialect>("UPDATE ", kname, Some(true))
+        });
+        let n = db.execute(&sql, &[self.to_values().swap_remove(ki)])?;
+        self.__after_delete(db)?;
+        Ok(n)
+    }
+
+    fn force_delete<E: Executor + ?Sized>(&self, db: &E) -> Result<u64> {
+        let (ki, kname) = key_of::<M>()?;
+        self.__before_delete(db)?;
+        let sql = cache::sql_for::<M, E::Dialect>(shape(&Stmt::DeleteByKey), || {
+            by_key::<M, E::Dialect>("DELETE FROM ", kname, None)
+        });
+        let n = db.execute(&sql, &[self.to_values().swap_remove(ki)])?;
+        self.__after_delete(db)?;
+        Ok(n)
+    }
+
+    fn restore<E: Executor + ?Sized>(&self, db: &E) -> Result<u64> {
+        if M::TABLE.soft_delete().is_none() {
+            return Err(Error::Unsupported(format!(
+                "{} has no soft_delete column",
+                M::TABLE.name
+            )));
+        }
+        let (ki, kname) = key_of::<M>()?;
+        let sql = cache::sql_for::<M, E::Dialect>(shape(&Stmt::RestoreByKey), || {
+            by_key::<M, E::Dialect>("UPDATE ", kname, Some(false))
+        });
+        db.execute(&sql, &[self.to_values().swap_remove(ki)])
+    }
+
+    fn find<E: Executor + ?Sized, K: SqlType>(db: &E, key: K) -> Result<Option<Self>> {
+        let (_, kname) = key_of::<M>()?;
+        let sql = cache::sql_for::<M, E::Dialect>(shape(&Stmt::FindByKey), || {
+            let mut s = String::from("SELECT ");
+            select_list::<E::Dialect>(&mut s, M::TABLE);
+            s.push_str(" FROM ");
+            <E::Dialect as Dialect>::quote(&mut s, M::TABLE.name);
+            s.push_str(" WHERE ");
+            <E::Dialect as Dialect>::quote(&mut s, kname);
+            s.push_str(" = ");
+            <E::Dialect as Dialect>::placeholder(&mut s, 1);
+            if let Some(c) = M::TABLE.soft_delete() {
+                s.push_str(" AND ");
+                <E::Dialect as Dialect>::quote(&mut s, c.name);
+                s.push_str(" IS NULL");
+            }
+            s
+        });
+        let rows = db.query(&sql, &[key.to_value()])?;
+        let mut found = rows.into_iter().next().map(M::from_row).transpose()?;
+        if let Some(m) = &mut found {
+            m.__after_find(db)?;
+        }
+        Ok(found)
     }
 }
