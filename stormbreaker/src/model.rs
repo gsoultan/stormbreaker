@@ -7,7 +7,7 @@ use crate::dialect::Dialect;
 use crate::error::{DecodeError, Error, Result};
 use crate::executor::Executor;
 use crate::query::{AnyCol, Select};
-use crate::schema::TableDef;
+use crate::schema::{ColumnType, TableDef};
 use crate::value::{Row, SqlType, Value};
 
 /// A struct mapped to a table. Derive it with `#[derive(Model)]`; the
@@ -131,7 +131,8 @@ pub fn take<T: SqlType>(it: &mut std::vec::IntoIter<Value>, column: &'static str
 #[derive(Hash)]
 enum Stmt {
     Insert(usize),
-    UpdateByKey,
+    /// UPDATE ... SET these columns WHERE key = ?.
+    UpdateByKey(Vec<usize>),
     DeleteByKey,
     SoftDeleteByKey,
     RestoreByKey,
@@ -202,6 +203,122 @@ fn returning<D: Dialect>(s: &mut String, t: &TableDef) {
     if let Some(c) = t.columns.iter().find(|c| c.auto_increment) {
         s.push_str(" RETURNING ");
         D::quote(s, c.name);
+    }
+}
+
+/// `UPDATE t SET <cols> WHERE key = ?` for model `m`. An empty column list
+/// sends nothing.
+fn update_columns<M: Model, E: Executor + ?Sized>(m: &M, db: &E, cols: &[usize]) -> Result<u64> {
+    if cols.is_empty() {
+        return Ok(0);
+    }
+    let (ki, kname) = key_of::<M>()?;
+    let t = M::TABLE;
+    let sql = cache::sql_for::<M, E::Dialect>(shape(&Stmt::UpdateByKey(cols.to_vec())), || {
+        let mut s = String::from("UPDATE ");
+        <E::Dialect as Dialect>::quote(&mut s, t.name);
+        s.push_str(" SET ");
+        for (n, i) in cols.iter().enumerate() {
+            if n > 0 {
+                s.push_str(", ");
+            }
+            <E::Dialect as Dialect>::quote(&mut s, t.columns[*i].name);
+            s.push_str(" = ");
+            <E::Dialect as Dialect>::placeholder(&mut s, n + 1);
+        }
+        s.push_str(" WHERE ");
+        <E::Dialect as Dialect>::quote(&mut s, kname);
+        s.push_str(" = ");
+        <E::Dialect as Dialect>::placeholder(&mut s, cols.len() + 1);
+        s
+    });
+    let mut vals = m.to_values();
+    let mut args: Vec<Value> = cols
+        .iter()
+        .map(|i| std::mem::replace(&mut vals[*i], Value::Null(ColumnType::Text)))
+        .collect();
+    args.push(vals.swap_remove(ki));
+    db.execute(&sql, &args)
+}
+
+/// A model with dirty tracking: it remembers the values it was loaded (or
+/// last saved) with, and [`Tracked::save`] updates only the columns that
+/// changed since. storm's dirty mask, without a field on the model.
+///
+/// ```ignore
+/// let mut u = Tracked::new(User::get(&db, 1)?);
+/// u.name = Some("Ada".into());
+/// u.save(&db)?; // UPDATE "users" SET "name" = ? WHERE "id" = ?
+/// ```
+#[derive(Debug, Clone)]
+pub struct Tracked<M: Model> {
+    model: M,
+    saved: Vec<Value>,
+}
+
+impl<M: Model> Tracked<M> {
+    /// Starts tracking a row as it is now: nothing is dirty yet.
+    pub fn new(model: M) -> Self {
+        let saved = model.to_values();
+        Tracked { model, saved }
+    }
+
+    /// The columns that differ from the saved values, as indexes into
+    /// `M::TABLE.columns`.
+    pub fn dirty(&self) -> Vec<usize> {
+        self.model
+            .to_values()
+            .iter()
+            .zip(&self.saved)
+            .enumerate()
+            .filter(|(_, (now, then))| now != then)
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// The names of the changed columns.
+    pub fn dirty_columns(&self) -> Vec<&'static str> {
+        self.dirty().into_iter().map(|i| M::TABLE.columns[i].name).collect()
+    }
+
+    /// Whether any column changed.
+    pub fn is_dirty(&self) -> bool {
+        !self.dirty().is_empty()
+    }
+
+    /// Updates the changed columns, if any, and marks the row clean. Runs
+    /// the update hooks; a column a `before_update` hook changes is saved
+    /// too. Returns the number of rows changed: zero when nothing was dirty
+    /// or no row had the key.
+    pub fn save<E: Executor + ?Sized>(&mut self, db: &E) -> Result<u64> {
+        let (ki, _) = key_of::<M>()?;
+        if !self.is_dirty() {
+            return Ok(0);
+        }
+        self.model.__before_update(db)?;
+        let cols: Vec<usize> = self.dirty().into_iter().filter(|i| *i != ki).collect();
+        let n = update_columns(&self.model, db, &cols)?;
+        self.model.__after_update(db)?;
+        self.saved = self.model.to_values();
+        Ok(n)
+    }
+
+    /// Stops tracking and returns the model.
+    pub fn into_inner(self) -> M {
+        self.model
+    }
+}
+
+impl<M: Model> std::ops::Deref for Tracked<M> {
+    type Target = M;
+    fn deref(&self) -> &M {
+        &self.model
+    }
+}
+
+impl<M: Model> std::ops::DerefMut for Tracked<M> {
+    fn deref_mut(&mut self) -> &mut M {
+        &mut self.model
     }
 }
 
@@ -305,6 +422,10 @@ pub trait Crud: Model {
     /// Updates every non-key column of the row with this key. Returns the
     /// number of rows changed: zero means no row had the key.
     fn update<E: Executor + ?Sized>(&mut self, db: &E) -> Result<u64>;
+
+    /// Updates only the named columns of the row with this key: a partial
+    /// update. The key itself is never set. Runs the update hooks.
+    fn update_columns<E: Executor + ?Sized>(&mut self, db: &E, cols: &[AnyCol<Self>]) -> Result<u64>;
 
     /// Deletes the row with this key — on a soft-delete table, marks it
     /// deleted.
@@ -440,36 +561,21 @@ impl<M: Model> Crud for M {
     }
 
     fn update<E: Executor + ?Sized>(&mut self, db: &E) -> Result<u64> {
-        let (ki, kname) = key_of::<M>()?;
+        let (ki, _) = key_of::<M>()?;
         self.__before_update(db)?;
-        let t = M::TABLE;
-        let sql = cache::sql_for::<M, E::Dialect>(shape(&Stmt::UpdateByKey), || {
-            let mut s = String::from("UPDATE ");
-            <E::Dialect as Dialect>::quote(&mut s, t.name);
-            s.push_str(" SET ");
-            let mut n = 0;
-            for (i, c) in t.columns.iter().enumerate() {
-                if i == ki {
-                    continue;
-                }
-                if n > 0 {
-                    s.push_str(", ");
-                }
-                n += 1;
-                <E::Dialect as Dialect>::quote(&mut s, c.name);
-                s.push_str(" = ");
-                <E::Dialect as Dialect>::placeholder(&mut s, n);
-            }
-            s.push_str(" WHERE ");
-            <E::Dialect as Dialect>::quote(&mut s, kname);
-            s.push_str(" = ");
-            <E::Dialect as Dialect>::placeholder(&mut s, n + 1);
-            s
-        });
-        let mut vals = self.to_values();
-        let key = vals.remove(ki);
-        vals.push(key);
-        let n = db.execute(&sql, &vals)?;
+        let all: Vec<usize> = (0..M::TABLE.columns.len()).filter(|i| *i != ki).collect();
+        let n = update_columns(self, db, &all)?;
+        self.__after_update(db)?;
+        Ok(n)
+    }
+
+    fn update_columns<E: Executor + ?Sized>(&mut self, db: &E, cols: &[AnyCol<Self>]) -> Result<u64> {
+        let (ki, _) = key_of::<M>()?;
+        self.__before_update(db)?;
+        let mut idx: Vec<usize> = cols.iter().map(|c| c.index).filter(|i| *i != ki).collect();
+        idx.sort_unstable();
+        idx.dedup();
+        let n = update_columns(self, db, &idx)?;
         self.__after_update(db)?;
         Ok(n)
     }

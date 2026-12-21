@@ -3,7 +3,7 @@
 
 use super::{Change, ChangeKind, Object, Plan};
 use crate::dialect::Dialect;
-use crate::schema::{normalize_predicate, Column, ColumnType, Index, Table};
+use crate::schema::{normalize_default, normalize_predicate, Column, ColumnType, Index, Table};
 
 const FIXED: [ColumnType; 14] = [
     ColumnType::Bool,
@@ -108,6 +108,7 @@ fn by_dependency(tables: Vec<&Table>) -> Vec<&Table> {
 fn same_index(a: &Index, b: &Index) -> bool {
     a.columns == b.columns
         && a.unique == b.unique
+        && a.full_text == b.full_text
         && a.predicate.as_deref().map(normalize_predicate) == b.predicate.as_deref().map(normalize_predicate)
 }
 
@@ -129,7 +130,7 @@ pub fn diff<D: Dialect>(want: &[Table], have: &[Table], declared_only: bool) -> 
             Object::Table,
             &w.name,
             &w.name,
-            vec![D::create_table(&w.name, &cols, &w.foreign_keys)],
+            vec![D::create_table(&w.name, &cols, &w.foreign_keys, &w.checks)],
         ));
         for i in &w.indexes {
             changes.push(change(
@@ -137,7 +138,7 @@ pub fn diff<D: Dialect>(want: &[Table], have: &[Table], declared_only: bool) -> 
                 Object::Index,
                 &w.name,
                 &i.name,
-                vec![D::create_index(&w.name, i)],
+                D::index_statements(&w.name, i),
             ));
         }
     }
@@ -202,7 +203,11 @@ fn alter_table<D: Dialect>(w: &Table, h: &Table, all: &[Table]) -> Vec<Change> {
                 }
                 let type_changed = hc.type_name != wc.type_name;
                 let null_changed = hc.nullable != wc.nullable;
-                if !type_changed && !null_changed {
+                // An identity's default belongs to the engine, not the model.
+                let default_changed = !wc.auto_increment
+                    && !hc.auto_increment
+                    && hc.default.as_deref().map(normalize_default) != wc.default.as_deref().map(normalize_default);
+                if !type_changed && !null_changed && !default_changed {
                     continue;
                 }
                 let loss = column_loss::<D>(t, hc, wc);
@@ -211,13 +216,25 @@ fn alter_table<D: Dialect>(w: &Table, h: &Table, all: &[Table]) -> Vec<Change> {
                     rebuild_loses.extend(loss);
                     continue;
                 }
-                let stmts = D::alter_column(t, wc, &wc.type_name, type_changed, null_changed);
-                let c = change(ChangeKind::AlterColumn, Object::Column, t, &wc.name, stmts);
-                alters.push(if loss.is_empty() {
-                    c
-                } else {
-                    destructive(c, loss.join("; "))
-                });
+                if type_changed || null_changed {
+                    let stmts = D::alter_column(t, wc, &wc.type_name, type_changed, null_changed);
+                    let c = change(ChangeKind::AlterColumn, Object::Column, t, &wc.name, stmts);
+                    alters.push(if loss.is_empty() {
+                        c
+                    } else {
+                        destructive(c, loss.join("; "))
+                    });
+                }
+                if default_changed {
+                    // Only new rows see a default: changing one loses nothing.
+                    alters.push(change(
+                        ChangeKind::AlterColumn,
+                        Object::Column,
+                        t,
+                        &wc.name,
+                        vec![D::set_default(t, &wc.name, wc.default.as_deref())],
+                    ));
+                }
             }
             None => {
                 let no_default_not_null = !wc.nullable && wc.default.is_none() && !wc.auto_increment;
@@ -330,6 +347,63 @@ fn alter_table<D: Dialect>(w: &Table, h: &Table, all: &[Table]) -> Vec<Change> {
         ));
     }
 
+    // CHECK constraints, matched by name; one whose expression changed is
+    // dropped and added again.
+    let mut drop_check = Vec::new();
+    let mut add_check = Vec::new();
+    for hc in &h.checks {
+        let kept = w
+            .checks
+            .iter()
+            .find(|wc| wc.name == hc.name)
+            .filter(|wc| normalize_predicate(&wc.expr) == normalize_predicate(&hc.expr));
+        if kept.is_some() {
+            continue;
+        }
+        let why = format!("drops check {} on {t}; it stops being enforced", hc.name);
+        if D::REBUILD_TO_ALTER {
+            rebuild_for.push(format!("changes check {}", hc.name));
+            if !w.checks.iter().any(|wc| wc.name == hc.name) {
+                rebuild_loses.push(why);
+            }
+            continue;
+        }
+        let c = change(
+            ChangeKind::DropCheck,
+            Object::Check,
+            t,
+            &hc.name,
+            vec![D::drop_check(t, &hc.name)],
+        );
+        drop_check.push(if w.checks.iter().any(|wc| wc.name == hc.name) {
+            // Replaced, not removed: the new one is added in the same
+            // transaction.
+            c
+        } else {
+            destructive(c, why)
+        });
+    }
+    for wc in &w.checks {
+        let same = h
+            .checks
+            .iter()
+            .any(|hc| hc.name == wc.name && normalize_predicate(&hc.expr) == normalize_predicate(&wc.expr));
+        if same {
+            continue;
+        }
+        if D::REBUILD_TO_ALTER {
+            rebuild_for.push(format!("adds check {}", wc.name));
+            continue;
+        }
+        add_check.push(change(
+            ChangeKind::AddCheck,
+            Object::Check,
+            t,
+            &wc.name,
+            vec![D::add_check(t, wc)],
+        ));
+    }
+
     if !rebuild_for.is_empty() {
         // The rebuild drops the old table and with it every index, so the
         // index steps are part of it rather than beside it.
@@ -366,7 +440,7 @@ fn alter_table<D: Dialect>(w: &Table, h: &Table, all: &[Table]) -> Vec<Change> {
                         Object::Index,
                         t,
                         &hi.name,
-                        vec![D::drop_index(t, &hi.name)],
+                        D::drop_index_statements(t, hi),
                     ),
                     format!(
                         "replaces index {} on {t}; it is missing while the new one builds",
@@ -378,7 +452,7 @@ fn alter_table<D: Dialect>(w: &Table, h: &Table, all: &[Table]) -> Vec<Change> {
                     Object::Index,
                     t,
                     &wi.name,
-                    vec![D::create_index(t, wi)],
+                    D::index_statements(t, wi),
                 ));
             }
             None => drop_idx.push(destructive(
@@ -387,7 +461,7 @@ fn alter_table<D: Dialect>(w: &Table, h: &Table, all: &[Table]) -> Vec<Change> {
                     Object::Index,
                     t,
                     &hi.name,
-                    vec![D::drop_index(t, &hi.name)],
+                    D::drop_index_statements(t, hi),
                 ),
                 index_loss(hi),
             )),
@@ -403,12 +477,14 @@ fn alter_table<D: Dialect>(w: &Table, h: &Table, all: &[Table]) -> Vec<Change> {
             Object::Index,
             t,
             &wi.name,
-            vec![D::create_index(t, wi)],
+            D::index_statements(t, wi),
         ));
     }
 
-    // Indexes and keys go before the columns they cover, and come back after.
+    // Indexes, keys and checks go before the columns they cover, and come
+    // back after.
     let mut out = drop_fk;
+    out.extend(drop_check);
     out.extend(drop_idx);
     out.extend(renames);
     out.extend(adds);
@@ -416,6 +492,7 @@ fn alter_table<D: Dialect>(w: &Table, h: &Table, all: &[Table]) -> Vec<Change> {
     out.extend(drops);
     out.extend(create_idx);
     out.extend(add_fk);
+    out.extend(add_check);
     out
 }
 
@@ -426,7 +503,15 @@ fn rebuild<D: Dialect>(w: &Table, h: &Table) -> Vec<String> {
     let t = &w.name;
     let tmp = format!("_stormbreaker_new_{t}");
     let cols: Vec<_> = w.columns.iter().flat_map(typed).collect();
-    let mut out = vec![D::create_table(&tmp, &cols, &w.foreign_keys)];
+    // A full-text index lives beside the table (an FTS5 table and its
+    // triggers), so it is dropped first and built again over the new table.
+    let mut out: Vec<String> = h
+        .indexes
+        .iter()
+        .filter(|i| i.full_text)
+        .flat_map(|i| D::drop_full_text(t, &i.name))
+        .collect();
+    out.push(D::create_table(&tmp, &cols, &w.foreign_keys, &w.checks));
 
     let mut into = String::new();
     let mut from = String::new();
@@ -459,7 +544,7 @@ fn rebuild<D: Dialect>(w: &Table, h: &Table) -> Vec<String> {
     out.push(D::drop_table(t));
     out.push(D::rename_table(&tmp, t));
     for i in &w.indexes {
-        out.push(D::create_index(t, i));
+        out.extend(D::index_statements(t, i));
     }
     out
 }
@@ -497,6 +582,7 @@ mod tests {
             columns,
             indexes: vec![],
             foreign_keys: vec![],
+            checks: vec![],
         }
     }
 
@@ -525,6 +611,7 @@ mod tests {
             columns: vec!["email".into()],
             unique: true,
             predicate: None,
+            full_text: false,
         });
         let plan = diff::<Postgres>(&[w], &[], false);
         assert_eq!(plan.changes.len(), 2);
@@ -652,6 +739,7 @@ mod tests {
             columns: vec!["x".into()],
             unique: false,
             predicate: None,
+            full_text: false,
         });
         let plan = diff::<Postgres>(
             &[table("t", vec![pk(), col("x", ColumnType::Text, true)])],
@@ -713,6 +801,7 @@ mod tests {
             columns: vec!["e".into()],
             unique: true,
             predicate: Some(p.into()),
+            full_text: false,
         };
         let mut w = table("t", vec![pk(), col("e", ColumnType::Text, false)]);
         w.indexes.push(ix("deleted_at IS NULL"));

@@ -67,6 +67,19 @@ pub struct ColumnDef {
     /// The soft-delete marker: `#[storm(soft_delete)]` on a nullable
     /// timestamp. Deleting sets it; reads leave out rows where it is set.
     pub soft_delete: bool,
+    /// `#[storm(fulltext)]`: searchable with [`crate::Col::matches`].
+    pub full_text: bool,
+}
+
+/// A CHECK constraint declared with `#[storm(check(name = "...", expr = "..."))]`.
+#[derive(Debug, Clone, Copy)]
+pub struct CheckDef {
+    pub name: &'static str,
+    /// The boolean expression, as SQL. PostgreSQL prints a check back in its
+    /// own canonical form; write it that way (`(age >= 0)` stays as is, but
+    /// `x IN (1, 2)` comes back as `x = ANY (ARRAY[1, 2])`) or every diff
+    /// will see a change.
+    pub expr: &'static str,
 }
 
 /// A foreign key declared on the model, with `#[storm(references = "t(c)")]`
@@ -97,6 +110,7 @@ pub struct TableDef {
     pub columns: &'static [ColumnDef],
     pub indexes: &'static [IndexDef],
     pub foreign_keys: &'static [ForeignKeyDef],
+    pub checks: &'static [CheckDef],
 }
 
 impl TableDef {
@@ -124,6 +138,7 @@ impl TableDef {
                     columns: vec![c.name.to_string()],
                     unique: true,
                     predicate: live.clone(),
+                    full_text: false,
                 });
             } else if c.indexed && !c.primary_key {
                 indexes.push(Index {
@@ -131,6 +146,7 @@ impl TableDef {
                     columns: vec![c.name.to_string()],
                     unique: false,
                     predicate: None,
+                    full_text: false,
                 });
             }
         }
@@ -140,8 +156,26 @@ impl TableDef {
                 columns: i.columns.iter().map(|s| s.to_string()).collect(),
                 unique: i.unique,
                 predicate: if i.unique { live.clone() } else { None },
+                full_text: false,
             });
         }
+        for c in self.columns.iter().filter(|c| c.full_text) {
+            indexes.push(Index {
+                name: format!("{}_{}_fts", self.name, c.name),
+                columns: vec![c.name.to_string()],
+                unique: false,
+                predicate: None,
+                full_text: true,
+            });
+        }
+        let checks = self
+            .checks
+            .iter()
+            .map(|c| Check {
+                name: c.name.to_string(),
+                expr: c.expr.to_string(),
+            })
+            .collect();
         let foreign_keys = self
             .foreign_keys
             .iter()
@@ -171,6 +205,7 @@ impl TableDef {
                 .collect(),
             indexes,
             foreign_keys,
+            checks,
         }
     }
 }
@@ -182,6 +217,14 @@ pub struct Table {
     pub columns: Vec<Column>,
     pub indexes: Vec<Index>,
     pub foreign_keys: Vec<ForeignKey>,
+    pub checks: Vec<Check>,
+}
+
+/// An owned CHECK constraint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Check {
+    pub name: String,
+    pub expr: String,
 }
 
 impl Table {
@@ -215,6 +258,42 @@ pub struct Index {
     pub unique: bool,
     /// The WHERE of a partial index.
     pub predicate: Option<String>,
+    /// A full-text index: a GIN index over `to_tsvector` on PostgreSQL, a
+    /// FULLTEXT index on MySQL, an FTS5 table kept in step by triggers on
+    /// SQLite.
+    pub full_text: bool,
+}
+
+/// Normalises a column default for comparison: PostgreSQL reports
+/// `'x'::text` for `'x'`, and SQLite keeps whatever was written.
+pub fn normalize_default(d: &str) -> String {
+    let mut d = d.trim();
+    while d.starts_with('(') && d.ends_with(')') {
+        d = d[1..d.len() - 1].trim();
+    }
+    if let Some(rest) = d.strip_prefix('\'') {
+        // A string literal: keep it up to its closing quote, drop any cast.
+        let mut out = String::from("'");
+        let mut chars = rest.chars().peekable();
+        while let Some(c) = chars.next() {
+            out.push(c);
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    out.push(chars.next().unwrap_or('\''));
+                    continue;
+                }
+                break;
+            }
+        }
+        return out;
+    }
+    let d = d.split("::").next().unwrap_or(d).trim().to_ascii_lowercase();
+    match d.as_str() {
+        "now()" | "current_timestamp" => "current_timestamp".into(),
+        "true" => "true".into(),
+        "false" => "false".into(),
+        _ => d,
+    }
 }
 
 /// Normalises a SQL predicate for comparison: catalogues add parentheses,

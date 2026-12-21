@@ -15,7 +15,7 @@ use crate::dialect::Dialect;
 use crate::error::{Error, Result};
 use crate::executor::Executor;
 use crate::model::{select_list, Model};
-use crate::schema::TableDef;
+use crate::schema::{ColumnType, TableDef};
 use crate::value::{SqlType, Value};
 
 /// A typed column of model `M` holding Rust type `T`.
@@ -167,6 +167,16 @@ impl<M, T: SqlType> Col<M, T> {
         self.ge(lo).and(self.le(hi))
     }
 
+    /// A full-text match on a `#[storm(fulltext)]` column: PostgreSQL's
+    /// `websearch_to_tsquery`, MySQL's `MATCH ... AGAINST`, or SQLite FTS5.
+    /// Words are ANDed; the search text is bound, never spliced.
+    pub fn matches(self, search: impl Into<String>) -> Pred<M> {
+        Pred::new(Expr::Match {
+            col: self.index,
+            arg: search.into(),
+        })
+    }
+
     /// An assignment for [`Select::update`].
     pub fn set(self, v: impl Into<T>) -> Assign<M> {
         Assign {
@@ -221,6 +231,10 @@ enum Expr {
     And(Vec<Expr>),
     Or(Vec<Expr>),
     Not(Box<Expr>),
+    Match {
+        col: usize,
+        arg: String,
+    },
 }
 
 impl Expr {
@@ -256,6 +270,21 @@ impl Expr {
                 5u8.hash(h);
                 x.shape(h);
             }
+            Expr::Match { col, .. } => {
+                6u8.hash(h);
+                col.hash(h);
+            }
+        }
+    }
+
+    /// The first column a full-text match names that has no full-text
+    /// index.
+    fn unindexed_match(&self, t: &TableDef) -> Option<&'static str> {
+        match self {
+            Expr::Match { col, .. } => Some(t.columns[*col]).filter(|c| !c.full_text).map(|c| c.name),
+            Expr::And(xs) | Expr::Or(xs) => xs.iter().find_map(|x| x.unindexed_match(t)),
+            Expr::Not(x) => x.unindexed_match(t),
+            _ => None,
         }
     }
 
@@ -310,10 +339,15 @@ impl Expr {
                 x.render::<D>(t, buf, n);
                 buf.push(')');
             }
+            Expr::Match { col: c, .. } => {
+                let name = t.columns[*c].name;
+                *n += 1;
+                D::full_text_match(buf, name, &format!("{}_{name}_fts", t.name), *n);
+            }
         }
     }
 
-    fn bind(&self, out: &mut Vec<Value>) {
+    fn bind<D: Dialect>(&self, out: &mut Vec<Value>) {
         match self {
             Expr::Cmp { arg, .. } => {
                 if !arg.is_null() {
@@ -322,8 +356,9 @@ impl Expr {
             }
             Expr::In { args, .. } => out.extend(args.iter().cloned()),
             Expr::Null { .. } => {}
-            Expr::And(xs) | Expr::Or(xs) => xs.iter().for_each(|x| x.bind(out)),
-            Expr::Not(x) => x.bind(out),
+            Expr::And(xs) | Expr::Or(xs) => xs.iter().for_each(|x| x.bind::<D>(out)),
+            Expr::Not(x) => x.bind::<D>(out),
+            Expr::Match { arg, .. } => out.push(Value::Text(D::full_text_query(arg))),
         }
     }
 }
@@ -436,10 +471,23 @@ enum Deleted {
     Only,
 }
 
+/// An aggregate function.
+#[derive(Debug, Hash, Clone, Copy, PartialEq, Eq)]
+enum Agg {
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
 #[derive(Hash, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Select,
     Count,
+    /// One aggregate over a column.
+    Aggregate(Agg, usize),
+    /// `SELECT col, COUNT(*) ... GROUP BY col`.
+    CountBy(usize),
     Delete,
     Update,
     /// Sets the soft-delete marker.
@@ -619,6 +667,45 @@ impl<M: Model> Select<M> {
                 s.push_str("SELECT COUNT(*) FROM ");
                 D::quote(&mut s, t.name);
             }
+            Kind::Aggregate(f, c) => {
+                let col = t.columns[c];
+                let mut inner = String::from(match f {
+                    Agg::Sum => "SUM(",
+                    Agg::Avg => "AVG(",
+                    Agg::Min => "MIN(",
+                    Agg::Max => "MAX(",
+                });
+                D::quote(&mut inner, col.name);
+                inner.push(')');
+                // SUM widens to the engine's widest type of the family and
+                // AVG of integers is a decimal on some engines: cast both, so
+                // the result decodes as the column's Rust type or as f64.
+                let cast = match (f, col.ty) {
+                    (Agg::Avg, _) => Some(ColumnType::Double),
+                    (Agg::Sum, ColumnType::SmallInt | ColumnType::Int | ColumnType::BigInt) => Some(ColumnType::BigInt),
+                    (Agg::Sum, ColumnType::Real | ColumnType::Double) => Some(ColumnType::Double),
+                    _ => None,
+                };
+                s.push_str("SELECT ");
+                match cast {
+                    Some(ty) => {
+                        s.push_str("CAST(");
+                        s.push_str(&inner);
+                        s.push_str(" AS ");
+                        s.push_str(&D::cast_type(ty));
+                        s.push(')');
+                    }
+                    None => s.push_str(&inner),
+                }
+                s.push_str(" FROM ");
+                D::quote(&mut s, t.name);
+            }
+            Kind::CountBy(c) => {
+                s.push_str("SELECT ");
+                D::quote(&mut s, t.columns[c].name);
+                s.push_str(", COUNT(*) FROM ");
+                D::quote(&mut s, t.name);
+            }
             Kind::Delete => {
                 s.push_str("DELETE FROM ");
                 D::quote(&mut s, t.name);
@@ -654,6 +741,12 @@ impl<M: Model> Select<M> {
             s.push_str(" WHERE ");
             e.render::<D>(t, &mut s, &mut n);
         }
+        if let Kind::CountBy(c) = kind {
+            s.push_str(" GROUP BY ");
+            D::quote(&mut s, t.columns[c].name);
+            s.push_str(" ORDER BY ");
+            D::quote(&mut s, t.columns[c].name);
+        }
         if matches!(kind, Kind::Select) {
             for (i, (c, desc)) in self.order.iter().enumerate() {
                 s.push_str(if i == 0 { " ORDER BY " } else { ", " });
@@ -682,10 +775,10 @@ impl<M: Model> Select<M> {
         s
     }
 
-    fn args(&self, kind: Kind, assigns: &[Assign<M>]) -> Vec<Value> {
+    fn args<D: Dialect>(&self, kind: Kind, assigns: &[Assign<M>]) -> Vec<Value> {
         let mut out: Vec<Value> = assigns.iter().map(|a| a.value.clone()).collect();
         if let Some(e) = &self.effective_filter() {
-            e.bind(&mut out);
+            e.bind::<D>(&mut out);
         }
         if matches!(kind, Kind::Select) {
             // Bound, not spliced: the text stays the same for every page.
@@ -703,8 +796,14 @@ impl<M: Model> Select<M> {
         if self.lock.is_some() && kind == Kind::Select && !D::ROW_LOCKS {
             return Err(Error::Unsupported(format!("row locks on {}", D::NAME)));
         }
+        if let Some(c) = self.filter.as_ref().and_then(|e| e.unindexed_match(M::TABLE)) {
+            return Err(Error::Unsupported(format!(
+                "{}.{c} has no full-text index; mark it #[storm(fulltext)]",
+                M::TABLE.name
+            )));
+        }
         let sql = cache::sql_for::<M, D>(self.shape(kind, assigns), || self.render::<D>(kind, assigns));
-        Ok((sql, self.args(kind, assigns)))
+        Ok((sql, self.args::<D>(kind, assigns)))
     }
 
     /// The SELECT statement and its arguments, for dialect `D`.
@@ -746,6 +845,73 @@ impl<M: Model> Select<M> {
             .and_then(|r| r.into_iter().next())
             .ok_or(Error::NotFound)?;
         Ok(i64::from_value(v)?)
+    }
+
+    fn aggregate<E: Executor + ?Sized>(&self, db: &E, f: Agg, col: usize) -> Result<Value> {
+        let (sql, args) = self.build::<E::Dialect>(Kind::Aggregate(f, col), &[])?;
+        Ok(db
+            .query(&sql, &args)?
+            .into_iter()
+            .next()
+            .and_then(|r| r.into_iter().next())
+            .unwrap_or(Value::Null(ColumnType::Text)))
+    }
+
+    /// `SUM(col)` over the matching rows; `None` when no row matches. Integer
+    /// columns are summed as 64-bit, then narrowed (checked) to `T`.
+    pub fn sum<E: Executor + ?Sized, T: SqlType>(&self, db: &E, col: Col<M, T>) -> Result<Option<T>> {
+        decode_opt(self.aggregate(db, Agg::Sum, col.index)?)
+    }
+
+    /// `AVG(col)` over the matching rows, as `f64`; `None` when no row
+    /// matches.
+    pub fn avg<E: Executor + ?Sized, T>(&self, db: &E, col: Col<M, T>) -> Result<Option<f64>> {
+        decode_opt(self.aggregate(db, Agg::Avg, col.index)?)
+    }
+
+    /// `MIN(col)` over the matching rows; `None` when no row matches.
+    pub fn min<E: Executor + ?Sized, T: SqlType>(&self, db: &E, col: Col<M, T>) -> Result<Option<T>> {
+        decode_opt(self.aggregate(db, Agg::Min, col.index)?)
+    }
+
+    /// `MAX(col)` over the matching rows; `None` when no row matches.
+    pub fn max<E: Executor + ?Sized, T: SqlType>(&self, db: &E, col: Col<M, T>) -> Result<Option<T>> {
+        decode_opt(self.aggregate(db, Agg::Max, col.index)?)
+    }
+
+    /// How many matching rows hold each value of `col`, in the column's
+    /// order: `GROUP BY col`.
+    pub fn count_by<E: Executor + ?Sized, T: SqlType>(&self, db: &E, col: Col<M, T>) -> Result<Vec<(T, i64)>> {
+        let (sql, args) = self.build::<E::Dialect>(Kind::CountBy(col.index), &[])?;
+        db.query(&sql, &args)?
+            .into_iter()
+            .map(|r| {
+                let mut it = r.into_iter();
+                let v = it.next().ok_or(Error::NotFound)?;
+                let n = it.next().ok_or(Error::NotFound)?;
+                Ok((T::from_value(v)?, i64::from_value(n)?))
+            })
+            .collect()
+    }
+
+    /// Loads, with each row, the rows of `C` whose foreign key `fk` holds
+    /// this row's primary key: two queries, however many rows.
+    pub fn with_many<C: Model, T: SqlType>(self, fk: Col<C, T>) -> WithMany<M, C> {
+        WithMany {
+            parents: self,
+            children: Select::new(),
+            fk: fk.index,
+        }
+    }
+
+    /// Loads, with each row, the row of `P` its foreign key `fk` points at:
+    /// two queries, however many rows.
+    pub fn with_one<P: Model, T: SqlType>(self, fk: Col<M, T>) -> WithOne<M, P> {
+        WithOne {
+            children: self,
+            fk: fk.index,
+            _p: PhantomData,
+        }
     }
 
     /// Whether any row matches.
@@ -839,5 +1005,135 @@ fn and(a: Option<Expr>, b: Expr) -> Expr {
             Expr::And(xs)
         }
         Some(e) => Expr::And(vec![e, b]),
+    }
+}
+
+fn decode_opt<T: SqlType>(v: Value) -> Result<Option<T>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(T::from_value(v)?))
+}
+
+/// A relation's key value, as a map key: integers of any width compare
+/// equal, so an `i32` key finds the `i64` that SQLite hands back.
+fn key_of(v: &Value) -> Option<String> {
+    match v {
+        Value::Null(_) => None,
+        Value::I16(n) => Some(format!("i{n}")),
+        Value::I32(n) => Some(format!("i{n}")),
+        Value::I64(n) => Some(format!("i{n}")),
+        other => Some(format!("{other:?}")),
+    }
+}
+
+/// How many keys one `IN (...)` list carries.
+const KEYS_PER_QUERY: usize = 1000;
+
+/// The primary key's column of `M`, or an error naming the model.
+fn primary_key<M: Model>() -> Result<usize> {
+    M::TABLE.primary_key().map(|(i, _)| i).ok_or_else(|| {
+        Error::Unsupported(format!(
+            "{} has no single-column primary key, so it cannot be one side of a relation",
+            M::TABLE.name
+        ))
+    })
+}
+
+/// Rows of `C` whose column `col` holds one of `keys`, in chunks.
+fn load_in<C: Model, E: Executor + ?Sized>(base: &Select<C>, col: usize, keys: Vec<Value>, db: &E) -> Result<Vec<C>> {
+    let mut out = Vec::new();
+    for chunk in keys.chunks(KEYS_PER_QUERY) {
+        let q = Select {
+            filter: Some(and(
+                base.filter.clone(),
+                Expr::In {
+                    col,
+                    args: chunk.to_vec(),
+                    negated: false,
+                },
+            )),
+            ..base.clone()
+        };
+        out.extend(q.all(db)?);
+    }
+    Ok(out)
+}
+
+/// Distinct non-NULL key values, in first-seen order.
+fn distinct(values: impl Iterator<Item = Value>) -> Vec<Value> {
+    let mut seen = std::collections::HashSet::new();
+    values.filter(|v| key_of(v).is_some_and(|k| seen.insert(k))).collect()
+}
+
+/// A query for rows of `M` with their rows of `C`. See [`Select::with_many`].
+#[derive(Debug)]
+pub struct WithMany<M, C> {
+    parents: Select<M>,
+    children: Select<C>,
+    fk: usize,
+}
+
+impl<M: Model, C: Model> WithMany<M, C> {
+    /// Narrows, orders or limits the children loaded for each row. A limit
+    /// applies to all of them together, not to each row's.
+    pub fn children(mut self, f: impl FnOnce(Select<C>) -> Select<C>) -> Self {
+        self.children = f(self.children);
+        self
+    }
+
+    /// Every matching row of `M`, each with its rows of `C`, in the order the
+    /// children query returns them.
+    pub fn all<E: Executor + ?Sized>(&self, db: &E) -> Result<Vec<(M, Vec<C>)>> {
+        let pk = primary_key::<M>()?;
+        let parents = self.parents.all(db)?;
+        let keys: Vec<Value> = parents.iter().map(|p| p.to_values().swap_remove(pk)).collect();
+        let mut slot = std::collections::HashMap::new();
+        for (i, k) in keys.iter().enumerate() {
+            if let Some(k) = key_of(k) {
+                slot.insert(k, i);
+            }
+        }
+        let mut out: Vec<(M, Vec<C>)> = parents.into_iter().map(|p| (p, Vec::new())).collect();
+        let kids = load_in(&self.children, self.fk, distinct(keys.into_iter()), db)?;
+        for c in kids {
+            let k = key_of(&c.to_values().swap_remove(self.fk));
+            if let Some(&i) = k.as_ref().and_then(|k| slot.get(k)) {
+                out[i].1.push(c);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// A query for rows of `M` with the row of `P` each points at. See
+/// [`Select::with_one`].
+#[derive(Debug)]
+pub struct WithOne<M, P> {
+    children: Select<M>,
+    fk: usize,
+    _p: PhantomData<fn() -> P>,
+}
+
+impl<M: Model, P: Model + Clone> WithOne<M, P> {
+    /// Every matching row of `M`, each with the row of `P` its foreign key
+    /// holds: `None` for a NULL key or a key with no row.
+    pub fn all<E: Executor + ?Sized>(&self, db: &E) -> Result<Vec<(M, Option<P>)>> {
+        let pk = primary_key::<P>()?;
+        let rows = self.children.all(db)?;
+        let fks: Vec<Value> = rows.iter().map(|r| r.to_values().swap_remove(self.fk)).collect();
+        let parents = load_in(&Select::<P>::new(), pk, distinct(fks.iter().cloned()), db)?;
+        let by_key: std::collections::HashMap<String, P> = parents
+            .into_iter()
+            .filter_map(|p| key_of(&p.to_values().swap_remove(pk)).map(|k| (k, p)))
+            .collect();
+        Ok(rows
+            .into_iter()
+            .zip(fks)
+            .map(|(r, k)| {
+                let p = key_of(&k).and_then(|k| by_key.get(&k).cloned());
+                (r, p)
+            })
+            .collect())
     }
 }

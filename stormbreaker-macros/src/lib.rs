@@ -46,6 +46,7 @@ struct FieldOpts {
     default: Option<String>,
     renamed_from: Option<String>,
     soft_delete: bool,
+    fulltext: bool,
     references: Option<(String, String)>,
     on_delete: Option<String>,
 }
@@ -119,6 +120,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     let mut indexes: Vec<IndexOpts> = Vec::new();
     let mut fks: Vec<ForeignKeyOpts> = Vec::new();
     let mut hooks = false;
+    let mut table_checks: Vec<(String, String)> = Vec::new();
     for attr in input.attrs.iter().filter(|a| a.path().is_ident("storm")) {
         attr.parse_nested_meta(|m| {
             if m.path.is_ident("table") {
@@ -159,6 +161,23 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 }
                 fks.push(fk);
                 Ok(())
+            } else if m.path.is_ident("check") {
+                let (mut name, mut expr) = (String::new(), String::new());
+                m.parse_nested_meta(|cm| {
+                    if cm.path.is_ident("name") {
+                        name = cm.value()?.parse::<LitStr>()?.value();
+                    } else if cm.path.is_ident("expr") {
+                        expr = cm.value()?.parse::<LitStr>()?.value();
+                    } else {
+                        return Err(cm.error("expected name = \"...\" or expr = \"...\""));
+                    }
+                    Ok(())
+                })?;
+                if name.is_empty() || expr.is_empty() {
+                    return Err(m.error("a check needs name = \"...\" and expr = \"...\""));
+                }
+                table_checks.push((name, expr));
+                Ok(())
             } else if m.path.is_ident("index") {
                 let mut ix = IndexOpts {
                     name: String::new(),
@@ -183,7 +202,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 indexes.push(ix);
                 Ok(())
             } else {
-                Err(m.error("expected table = \"...\", hooks, index(...) or foreign_key(...)"))
+                Err(m.error("expected table = \"...\", hooks, index(...), foreign_key(...) or check(...)"))
             }
         })?;
     }
@@ -234,6 +253,8 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                     o.renamed_from = Some(m.value()?.parse::<LitStr>()?.value());
                 } else if p.is_ident("soft_delete") {
                     o.soft_delete = true;
+                } else if p.is_ident("fulltext") {
+                    o.fulltext = true;
                 } else if p.is_ident("references") {
                     let v = m.value()?.parse::<LitStr>()?;
                     o.references = Some(parse_reference(&v.value(), v.span())?);
@@ -243,7 +264,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 } else {
                     return Err(m.error(
                         "expected column, primary_key, auto_increment, unique, index, skip, max_len, default, \
-                         renamed_from, soft_delete, references or on_delete",
+                         renamed_from, soft_delete, fulltext, references or on_delete",
                     ));
                 }
                 Ok(())
@@ -295,7 +316,26 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             Some(v) => quote! { ::core::option::Option::Some(#v) },
             None => quote! { ::core::option::Option::None },
         };
-        let (pk, ai, uq, ix, sd) = (o.primary_key, o.auto_increment, o.unique, o.index, o.soft_delete);
+        let (pk, ai, uq, ix, sd, ft) = (
+            o.primary_key,
+            o.auto_increment,
+            o.unique,
+            o.index,
+            o.soft_delete,
+            o.fulltext,
+        );
+        if ft {
+            let msg = format!("fulltext column {name} must be text");
+            checks.push(quote! {
+                const _: () = ::core::assert!(
+                    ::core::matches!(
+                        <#ty as ::stormbreaker::SqlType>::COLUMN_TYPE,
+                        ::stormbreaker::schema::ColumnType::Text | ::stormbreaker::schema::ColumnType::Varchar(_)
+                    ),
+                    #msg
+                );
+            });
+        }
         let default = opt(&o.default);
         let renamed = opt(&o.renamed_from);
         col_defs.push(quote! {
@@ -310,6 +350,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 default: #default,
                 renamed_from: #renamed,
                 soft_delete: #sd,
+                full_text: #ft,
             }
         });
         let const_ident = format_ident!("{}", fident.to_string().to_uppercase(), span = fident.span());
@@ -379,6 +420,9 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             }
         }
     });
+    let check_defs = table_checks.iter().map(|(name, expr)| {
+        quote! { ::stormbreaker::schema::CheckDef { name: #name, expr: #expr } }
+    });
     let hook_fns = if hooks {
         let fwd = |name: &str, mutable: bool| {
             let inner = format_ident!("__{}", name);
@@ -414,6 +458,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 columns: &[#(#col_defs),*],
                 indexes: &[#(#index_defs),*],
                 foreign_keys: &[#(#fk_defs),*],
+                checks: &[#(#check_defs),*],
             };
 
             fn from_row(row: ::stormbreaker::Row) -> ::stormbreaker::Result<Self> {
