@@ -2,8 +2,9 @@
 //!
 //! storm's `Executor` is four methods with a budget of five (its ADR-0005), so
 //! driver churn cannot reach the rest of the tree and a test can count round
-//! trips by decorating it. This is the same port: two statement methods, and
-//! a transaction contract beside it rather than inside it (storm's ADR-0011).
+//! trips by decorating it. This is the same port: two statement methods and
+//! a bulk load, with a transaction contract beside it rather than inside it
+//! (storm's ADR-0011).
 //!
 //! The port blocks, as storm's does in Go and as dbio's connections do. Call
 //! it from a thread, or from an async task through your runtime's
@@ -23,6 +24,64 @@ pub trait Executor: Send + Sync {
 
     /// Runs a statement and returns the number of rows it affected.
     fn execute(&self, sql: &str, args: &[Value]) -> Result<u64>;
+
+    /// Loads rows into `table`'s `columns` in bulk and returns how many
+    /// were loaded: storm's `CopyFrom`. PostgreSQL uses binary `COPY`; the
+    /// default sends multi-row INSERTs, as many rows per statement as the
+    /// parameter limit allows. Each row holds one value per column.
+    fn copy_from(&self, table: &str, columns: &[&str], rows: &[Vec<Value>]) -> Result<u64> {
+        copy_by_insert::<Self>(self, table, columns, rows)
+    }
+}
+
+/// The most bind parameters one statement may carry on any engine
+/// stormbreaker targets (SQLite's default is 32766, PostgreSQL's 65535).
+pub(crate) const MAX_PARAMS: usize = 32_000;
+
+/// [`Executor::copy_from`] as multi-row INSERTs.
+pub fn copy_by_insert<E: Executor + ?Sized>(db: &E, table: &str, columns: &[&str], rows: &[Vec<Value>]) -> Result<u64> {
+    if columns.is_empty() || rows.is_empty() {
+        return Ok(0);
+    }
+    if let Some(bad) = rows.iter().find(|r| r.len() != columns.len()) {
+        return Err(crate::Error::Unsupported(format!(
+            "copy_from row has {} values for {} columns",
+            bad.len(),
+            columns.len()
+        )));
+    }
+    let per = (MAX_PARAMS / columns.len()).clamp(1, 1000);
+    let mut n = 0;
+    for chunk in rows.chunks(per) {
+        let mut s = String::from("INSERT INTO ");
+        E::Dialect::quote(&mut s, table);
+        s.push_str(" (");
+        for (i, c) in columns.iter().enumerate() {
+            if i > 0 {
+                s.push_str(", ");
+            }
+            E::Dialect::quote(&mut s, c);
+        }
+        s.push_str(") VALUES ");
+        let mut p = 0;
+        for (r, _) in chunk.iter().enumerate() {
+            if r > 0 {
+                s.push_str(", ");
+            }
+            s.push('(');
+            for i in 0..columns.len() {
+                if i > 0 {
+                    s.push_str(", ");
+                }
+                p += 1;
+                E::Dialect::placeholder(&mut s, p);
+            }
+            s.push(')');
+        }
+        let args: Vec<Value> = chunk.iter().flatten().cloned().collect();
+        n += db.execute(&s, &args)?;
+    }
+    Ok(n)
 }
 
 /// An executor that can start a transaction.
@@ -47,5 +106,9 @@ impl<E: Executor + ?Sized> Executor for &E {
 
     fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {
         (**self).execute(sql, args)
+    }
+
+    fn copy_from(&self, table: &str, columns: &[&str], rows: &[Vec<Value>]) -> Result<u64> {
+        (**self).copy_from(table, columns, rows)
     }
 }

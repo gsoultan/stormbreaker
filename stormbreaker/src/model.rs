@@ -5,7 +5,7 @@ use std::hash::{Hash, Hasher};
 use crate::cache;
 use crate::dialect::Dialect;
 use crate::error::{DecodeError, Error, Result};
-use crate::executor::Executor;
+use crate::executor::{Executor, MAX_PARAMS};
 use crate::query::{AnyCol, Select};
 use crate::schema::{ColumnType, TableDef};
 use crate::value::{Row, SqlType, Value};
@@ -415,6 +415,12 @@ pub trait Crud: Model {
     /// allows, writing generated keys back in order.
     fn insert_many<E: Executor + ?Sized>(rows: &mut [Self], db: &E) -> Result<()>;
 
+    /// Bulk-loads rows through [`Executor::copy_from`]: binary `COPY` on
+    /// PostgreSQL, multi-row INSERTs elsewhere. Built for volume, so no
+    /// lifecycle hook runs and generated keys are not read back; use
+    /// [`Crud::insert_many`] when you need either.
+    fn copy_from<E: Executor + ?Sized>(rows: &[Self], db: &E) -> Result<u64>;
+
     /// Inserts the row, or on a conflict does what `on` says. Returns
     /// whether a row was written: `false` means a do-nothing conflict.
     fn upsert<E: Executor + ?Sized>(&mut self, db: &E, on: OnConflict<Self>) -> Result<bool>;
@@ -465,10 +471,6 @@ fn by_key<M: Model, D: Dialect>(head: &str, kname: &str, soft: Option<bool>) -> 
     }
     s
 }
-
-/// The most bind parameters one statement may carry on any engine
-/// stormbreaker targets (SQLite's default is 32766, PostgreSQL's 65535).
-const MAX_PARAMS: usize = 32_000;
 
 impl<M: Model> Crud for M {
     fn insert<E: Executor + ?Sized>(&mut self, db: &E) -> Result<()> {
@@ -558,6 +560,17 @@ impl<M: Model> Crud for M {
             self.__after_create(db)?;
         }
         Ok(written)
+    }
+
+    fn copy_from<E: Executor + ?Sized>(rows: &[Self], db: &E) -> Result<u64> {
+        let columns: Vec<&str> = M::TABLE
+            .columns
+            .iter()
+            .filter(|c| !c.auto_increment)
+            .map(|c| c.name)
+            .collect();
+        let values: Vec<Vec<Value>> = rows.iter().map(insert_args).collect();
+        db.copy_from(M::TABLE.name, &columns, &values)
     }
 
     fn update<E: Executor + ?Sized>(&mut self, db: &E) -> Result<u64> {

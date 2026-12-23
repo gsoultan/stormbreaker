@@ -28,6 +28,107 @@ use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
 use syn::{parse_macro_input, spanned::Spanned, Data, DeriveInput, Error, Fields, LitInt, LitStr};
 
+/// A raw SQL statement with its values bound: `sql!("... {} ...", value)`.
+/// Checked at compile time: the SQL must be a string literal, each `{}`
+/// takes one argument and every argument fills a `{}`, and a `{}` inside a
+/// quoted SQL string is refused (it would be bound, not spliced, which is
+/// never what a quoted placeholder means). `{{` and `}}` are literal braces.
+#[proc_macro]
+pub fn sql(input: TokenStream) -> TokenStream {
+    expand_sql(input.into())
+        .unwrap_or_else(Error::into_compile_error)
+        .into()
+}
+
+struct SqlInput {
+    text: LitStr,
+    args: Vec<syn::Expr>,
+}
+
+impl syn::parse::Parse for SqlInput {
+    fn parse(input: syn::parse::ParseStream) -> syn::Result<Self> {
+        let text: LitStr = input
+            .parse()
+            .map_err(|e| Error::new(e.span(), "sql! takes a string literal, then the values to bind"))?;
+        let mut args = Vec::new();
+        while !input.is_empty() {
+            input.parse::<syn::Token![,]>()?;
+            if input.is_empty() {
+                break;
+            }
+            args.push(input.parse()?);
+        }
+        Ok(SqlInput { text, args })
+    }
+}
+
+/// Splits SQL text at its `{}` placeholders.
+fn split_sql(text: &str, span: Span) -> syn::Result<Vec<String>> {
+    let mut parts = vec![String::new()];
+    let mut chars = text.chars().peekable();
+    let mut quote: Option<char> = None;
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' if quote.is_none() => quote = Some(c),
+            c2 if quote == Some(c2) => quote = None,
+            '{' if chars.peek() == Some(&'{') => {
+                chars.next();
+                parts.last_mut().expect("one part").push('{');
+                continue;
+            }
+            '}' if chars.peek() == Some(&'}') => {
+                chars.next();
+                parts.last_mut().expect("one part").push('}');
+                continue;
+            }
+            '{' => {
+                if chars.next() != Some('}') {
+                    return Err(Error::new(
+                        span,
+                        "a placeholder is {} with nothing inside; write {{ for a brace",
+                    ));
+                }
+                if quote.is_some() {
+                    return Err(Error::new(
+                        span,
+                        "a {} inside a quoted SQL string would be bound as a value, not spliced: remove the quotes",
+                    ));
+                }
+                parts.push(String::new());
+                continue;
+            }
+            '}' => return Err(Error::new(span, "unmatched }; write }} for a brace")),
+            _ => {}
+        }
+        parts.last_mut().expect("one part").push(c);
+    }
+    if let Some(q) = quote {
+        return Err(Error::new(span, format!("unterminated {q}-quoted string in the SQL")));
+    }
+    Ok(parts)
+}
+
+fn expand_sql(input: TokenStream2) -> syn::Result<TokenStream2> {
+    let SqlInput { text, args } = syn::parse2(input)?;
+    let parts = split_sql(&text.value(), text.span())?;
+    let holes = parts.len() - 1;
+    if holes != args.len() {
+        return Err(Error::new(
+            text.span(),
+            format!(
+                "the SQL has {holes} placeholder(s) but {} value(s) were given",
+                args.len()
+            ),
+        ));
+    }
+    Ok(quote! {
+        ::stormbreaker::raw::Raw::new(
+            &[#(#parts),*],
+            ::std::vec![#(::stormbreaker::raw::Bind::bind(&(#args))),*],
+        )
+    })
+}
+
 #[proc_macro_derive(Model, attributes(storm))]
 pub fn derive_model(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -483,4 +584,34 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             #(#col_consts)*
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn split(s: &str) -> Result<Vec<String>, String> {
+        split_sql(s, Span::call_site()).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn placeholders_split_the_text() {
+        assert_eq!(
+            split("SELECT a FROM t WHERE b = {} AND c > {}").unwrap(),
+            ["SELECT a FROM t WHERE b = ", " AND c > ", ""]
+        );
+        assert_eq!(
+            split("SELECT '{{x}}', \"a\"\"b\" FROM t").unwrap(),
+            ["SELECT '{x}', \"a\"\"b\" FROM t"]
+        );
+        assert_eq!(split("SELECT 'it''s' = {}").unwrap(), ["SELECT 'it''s' = ", ""]);
+    }
+
+    #[test]
+    fn quoted_or_malformed_placeholders_are_refused() {
+        assert!(split("SELECT '{}'").unwrap_err().contains("quoted"));
+        assert!(split("SELECT {x}").unwrap_err().contains("nothing inside"));
+        assert!(split("SELECT }").unwrap_err().contains("unmatched"));
+        assert!(split("SELECT 'open").unwrap_err().contains("unterminated"));
+    }
 }

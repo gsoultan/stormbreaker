@@ -71,6 +71,11 @@ impl crate::Executor for PgDb {
         let mut conn = self.pool.get().map_err(pool_err)?;
         execute(&mut conn, sql, args)
     }
+
+    fn copy_from(&self, table: &str, columns: &[&str], rows: &[Vec<Value>]) -> Result<u64> {
+        let mut conn = self.pool.get().map_err(pool_err)?;
+        copy(&mut conn, table, columns, rows)
+    }
 }
 
 impl crate::Database for PgDb {
@@ -127,6 +132,12 @@ impl crate::Executor for PgTx {
         let conn = g.as_mut().ok_or_else(ended)?;
         execute(conn, sql, args)
     }
+
+    fn copy_from(&self, table: &str, columns: &[&str], rows: &[Vec<Value>]) -> Result<u64> {
+        let mut g = self.lock();
+        let conn = g.as_mut().ok_or_else(ended)?;
+        copy(conn, table, columns, rows)
+    }
 }
 
 impl crate::Transaction for PgTx {
@@ -167,6 +178,26 @@ fn execute(conn: &mut Conn, sql: &str, args: &[Value]) -> Result<u64> {
     let params: Vec<Arg<'_>> = args.iter().map(Arg).collect();
     let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|a| a as &(dyn ToSql + Sync)).collect();
     conn.execute(sql, &refs).map_err(map_err)
+}
+
+/// Binary `COPY ... FROM STDIN`: one round trip for the whole load.
+fn copy(conn: &mut Conn, table: &str, columns: &[&str], rows: &[Vec<Value>]) -> Result<u64> {
+    if columns.is_empty() || rows.is_empty() {
+        return Ok(0);
+    }
+    if let Some(bad) = rows.iter().find(|r| r.len() != columns.len()) {
+        return Err(Error::Unsupported(format!(
+            "copy_from row has {} values for {} columns",
+            bad.len(),
+            columns.len()
+        )));
+    }
+    let args: Vec<Vec<Arg<'_>>> = rows.iter().map(|r| r.iter().map(Arg).collect()).collect();
+    let refs: Vec<Vec<&(dyn ToSql + Sync)>> = args
+        .iter()
+        .map(|r| r.iter().map(|a| a as &(dyn ToSql + Sync)).collect())
+        .collect();
+    conn.copy_in_rows(&[table], columns, refs.iter()).map_err(map_err)
 }
 
 /// Turns a dbio error into the crate's, lifting constraint violations

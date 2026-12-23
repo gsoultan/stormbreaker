@@ -51,14 +51,17 @@ pub mod hooks;
 pub mod migrate;
 pub mod model;
 pub mod query;
+pub mod raw;
 pub mod schema;
 pub mod value;
 
 pub use error::{ConstraintError, ConstraintKind, DecodeError, Error, Result};
 pub use executor::{Database, Executor, Transaction};
 pub use model::{Crud, Hooks, Model, OnConflict, Tracked};
-pub use query::{AnyCol, Assign, Col, LockWait, Order, Pred, Select, WithMany, WithOne};
-pub use stormbreaker_macros::Model;
+pub use query::{
+    AnyCol, Assign, Col, Columns, Join, JoinKey, LeftJoin, LockWait, Order, Pred, Select, WithMany, WithOne,
+};
+pub use stormbreaker_macros::{sql, Model};
 pub use value::{Row, SqlType, Value};
 
 /// Everything a model file needs.
@@ -67,5 +70,6 @@ pub mod prelude {
     pub use crate::executor::{Database, Executor, Transaction};
     pub use crate::model::{Crud, Hooks, Model, OnConflict, Tracked};
     pub use crate::query::Pred;
+    pub use stormbreaker_macros::sql;
     pub use stormbreaker_macros::Model;
 }

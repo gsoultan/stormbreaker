@@ -69,11 +69,20 @@ Checked against storm `main` at `ad7b640` (no storm commits landed since phase 2
 - [x] Aggregates: `sum`, `avg` (as `f64`), `min`, `max` and `count_by` (`GROUP BY` with counts), over any filter.
 - [x] Relations as fetch plans: `with_many(Child::FK)` returns `Vec<(Parent, Vec<Child>)>` and `with_one::<Parent, _>(Child::FK)` returns `Vec<(Child, Option<Parent>)>`, two queries whatever the row count (keys sent in chunks of 1000), with `children(|q| ...)` to filter or order the children.
 
-### Phase 3b — still to come
+### Phase 3b — joins, projections, raw SQL and bulk load
 
-- Declared joins, projections, `HAVING`, unions, top-N per group, anti-joins, many-to-many.
-- Typed raw SQL escape hatch, checked against a dev database at build time (a `sql!` macro that `PREPARE`s), composable as a join source.
-- `copy_from` (PostgreSQL `COPY`, which dbio-postgres has) and pipelined batches, restoring the full four-method port.
+Checked against storm `main` at `ad7b640` (still no storm commits since phase 2).
+
+- [x] `copy_from`, the fourth method of the port: `Executor::copy_from(table, columns, rows)` and `Crud::copy_from(&[M], db)`. PostgreSQL streams binary `COPY ... FROM STDIN` through dbio-postgres (in a transaction too); other engines fall back to multi-row `INSERT`s sized under the parameter limit. Statement hooks see one `Kind::Copy`; lifecycle hooks do not run and keys are not read back.
+- [x] Joins: `query().join((Child::FK, Parent::ID))` returns `Vec<(Child, Parent)>`, and `left_join` returns `Vec<(Child, Option<Parent>)>`. Tables are aliased `t0`/`t1`, so a self-join works; `filter_other` and `order_by_other` reach the joined table (its conditions go in `ON`, so a left join keeps unmatched rows), and its soft-delete column is honoured. A nullable key may join a non-null one. Row locks on a join are refused.
+- [x] Projections: `pluck(db, Col)` returns `Vec<T>`, and `project(db, (A, B, ...))` returns typed tuples of up to six columns, with no model built.
+- [x] `sql!`: raw SQL whose values are always bound. The macro checks at compile time that the SQL is a literal, that placeholders and values line up, and that no placeholder sits inside a quoted string; the dialect's placeholders are written in when it runs. `query_as::<(A, B)>`, `models::<M>` and `execute`.
+
+### Phase 3c — still to come
+
+- `HAVING`, unions, top-N per group, anti-joins, many-to-many and joins of more than two tables in the builder (until then, `sql!`).
+- Checking `sql!` against a dev database at build time (a `PREPARE`, as storm's generator does), and using one as a join source.
+- Pipelined batches.
 
 ### Phase 4 — more engines
 
