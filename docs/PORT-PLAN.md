@@ -52,20 +52,34 @@ Checked against storm `main` at `ad7b640` (no storm commits landed between phase
 - [x] Row locking: `for_update`, `for_share`, `skip_locked`, `no_wait`; refused on SQLite, which has no row locks.
 - [x] Foreign keys: `#[storm(references = "t(c)", on_delete = "cascade")]` and composite `#[storm(foreign_key(...))]`; created in dependency order, diffed (dropping one is destructive), rebuilt on SQLite.
 - [x] Types: `uuid::Uuid`, `chrono::DateTime<Utc>`, `NaiveDateTime`, `NaiveDate`, `serde_json::Value` (jsonb), `rust_decimal::Decimal`.
-- [ ] Moved to phase 3: dirty tracking (generated setters and a dirty mask so `update` writes only changed columns), diffing column defaults, `CHECK` constraints, arrays.
+- [x] Moved to phase 3: dirty tracking, diffing column defaults, `CHECK` constraints. Arrays moved to phase 4.
 
-### Phase 3 — reads beyond one table
+### Between phases 2 and 3 — drivers on dbio
 
-- Relations as fetch plans that change the type (`User::with_posts()` returns `UserWithPosts`), so an unloaded relation is a compile error. One query per relation, no N+1.
-- Declared joins, projections, aggregates, `GROUP BY`/`HAVING`, unions, top-N per group, anti-joins, many-to-many.
-- Full-text search: PostgreSQL `tsvector`/`websearch_to_tsquery` with GIN indexes, MySQL `FULLTEXT`/`MATCH ... AGAINST`, SQLite FTS5.
+- [x] PostgreSQL on `dbio-postgres` (blocking connections and pool), SQLite on rusqlite; the port, CRUD, queries, hooks and migrations are blocking, as storm's are in Go.
+
+### Phase 3 — schema details, search, and reads beyond one table
+
+Checked against storm `main` at `ad7b640` (no storm commits landed since phase 2).
+
+- [x] Column defaults diffed: compared after normalising casts, parentheses and `now()`; PostgreSQL and MySQL `SET`/`DROP DEFAULT` in place (not destructive), SQLite rebuilds.
+- [x] `CHECK` constraints: `#[storm(check(name = "...", expr = "..."))]`; created with the table, introspected (`pg_get_constraintdef`, SQLite's CREATE TABLE text), added and dropped by name; dropping one is destructive; SQLite rebuilds.
+- [x] Full-text search: `#[storm(fulltext)]` on a text column and `Col::matches(text)`. PostgreSQL: a GIN index over `to_tsvector('simple', col)` and `websearch_to_tsquery`. MySQL: `FULLTEXT` and `MATCH ... AGAINST`. SQLite: an external-content FTS5 table kept in step by triggers, rebuilt with its table; search words are quoted so FTS5 syntax is searched for. A match on a column with no full-text index is refused before it is sent.
+- [x] Dirty tracking: `Tracked<M>` remembers the values a row was loaded or saved with, and `save` updates only the columns that changed, so a concurrent change to another column survives. `update_columns(db, &[...])` for a partial update named by hand. (storm keeps a dirty mask on the model; a wrapper does the same without generated setters.)
+- [x] Aggregates: `sum`, `avg` (as `f64`), `min`, `max` and `count_by` (`GROUP BY` with counts), over any filter.
+- [x] Relations as fetch plans: `with_many(Child::FK)` returns `Vec<(Parent, Vec<Child>)>` and `with_one::<Parent, _>(Child::FK)` returns `Vec<(Child, Option<Parent>)>`, two queries whatever the row count (keys sent in chunks of 1000), with `children(|q| ...)` to filter or order the children.
+
+### Phase 3b — still to come
+
+- Declared joins, projections, `HAVING`, unions, top-N per group, anti-joins, many-to-many.
 - Typed raw SQL escape hatch, checked against a dev database at build time (a `sql!` macro that `PREPARE`s), composable as a join source.
-- `copy_from` (PostgreSQL `COPY`) and pipelined batches, restoring the full four-method port.
+- `copy_from` (PostgreSQL `COPY`, which dbio-postgres has) and pipelined batches, restoring the full four-method port.
 
 ### Phase 4 — more engines
 
 - MySQL/MariaDB at run time (dbio-mysql), with `auto` and introspection.
 - An async front end on dbio's kinetio runtime, behind a feature.
+- Array columns.
 - SQL Server (dbio-mssql), Oracle (experimental), CockroachDB (PostgreSQL client, with its refusals), ClickHouse (emulated keys and counts).
 - Functions, views and triggers as part of the model; partitions; range types.
 

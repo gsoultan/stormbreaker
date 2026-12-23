@@ -42,6 +42,7 @@ pub enum Object {
     Column,
     Index,
     ForeignKey,
+    Check,
 }
 
 /// What a step does.
@@ -59,6 +60,8 @@ pub enum ChangeKind {
     DropIndex,
     AddForeignKey,
     DropForeignKey,
+    AddCheck,
+    DropCheck,
 }
 
 /// One step of a plan.

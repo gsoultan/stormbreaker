@@ -6,7 +6,7 @@
 //! time. This is storm's "the dialect is a compile-time parameter" rule,
 //! carried over with the tool Rust has for it.
 
-use crate::schema::{Column, ColumnType, ForeignKey, Index};
+use crate::schema::{Check, Column, ColumnType, ForeignKey, Index};
 
 /// One SQL engine's spelling of the things stormbreaker emits.
 pub trait Dialect: Send + Sync + 'static {
@@ -64,7 +64,7 @@ pub trait Dialect: Send + Sync + 'static {
         None
     }
 
-    fn create_table(name: &str, cols: &[(Column, String)], fks: &[ForeignKey]) -> String {
+    fn create_table(name: &str, cols: &[(Column, String)], fks: &[ForeignKey], checks: &[Check]) -> String {
         let mut s = String::from("CREATE TABLE ");
         Self::quote(&mut s, name);
         s.push_str(" (\n");
@@ -79,8 +79,111 @@ pub trait Dialect: Send + Sync + 'static {
             s.push_str(",\n    ");
             s.push_str(&Self::foreign_key_ddl(name, f));
         }
+        for c in checks {
+            s.push_str(",\n    ");
+            s.push_str(&Self::check_ddl(c));
+        }
         s.push_str("\n)");
         s
+    }
+
+    /// `CONSTRAINT name CHECK (expr)`.
+    fn check_ddl(c: &Check) -> String {
+        let mut s = String::from("CONSTRAINT ");
+        Self::quote(&mut s, &c.name);
+        s.push_str(" CHECK (");
+        s.push_str(&c.expr);
+        s.push(')');
+        s
+    }
+
+    fn add_check(table: &str, c: &Check) -> String {
+        let mut s = String::from("ALTER TABLE ");
+        Self::quote(&mut s, table);
+        s.push_str(" ADD ");
+        s.push_str(&Self::check_ddl(c));
+        s
+    }
+
+    fn drop_check(table: &str, name: &str) -> String {
+        let mut s = String::from("ALTER TABLE ");
+        Self::quote(&mut s, table);
+        s.push_str(" DROP CONSTRAINT ");
+        Self::quote(&mut s, name);
+        s
+    }
+
+    /// Sets or drops a column's default. Engines that rebuild to alter
+    /// never get here.
+    fn set_default(table: &str, column: &str, default: Option<&str>) -> String {
+        let mut s = String::from("ALTER TABLE ");
+        Self::quote(&mut s, table);
+        s.push_str(" ALTER COLUMN ");
+        Self::quote(&mut s, column);
+        match default {
+            Some(d) => {
+                s.push_str(" SET DEFAULT ");
+                s.push_str(d);
+            }
+            None => s.push_str(" DROP DEFAULT"),
+        }
+        s
+    }
+
+    /// The statements that create a full-text index on one text column: a
+    /// GIN index over `to_tsvector('simple', column)` by default.
+    fn create_full_text(table: &str, i: &Index) -> Vec<String> {
+        let mut s = String::from("CREATE INDEX ");
+        Self::quote(&mut s, &i.name);
+        s.push_str(" ON ");
+        Self::quote(&mut s, table);
+        s.push_str(" USING GIN (to_tsvector('simple', ");
+        Self::quote(&mut s, &i.columns[0]);
+        s.push_str("))");
+        vec![s]
+    }
+
+    /// The statements that drop a full-text index.
+    fn drop_full_text(table: &str, name: &str) -> Vec<String> {
+        vec![Self::drop_index(table, name)]
+    }
+
+    /// Appends a full-text match of `column` against bound placeholder `n`.
+    /// `index` is the name of the column's full-text index.
+    fn full_text_match(buf: &mut String, column: &str, _index: &str, n: usize) {
+        buf.push_str("to_tsvector('simple', ");
+        Self::quote(buf, column);
+        buf.push_str(") @@ websearch_to_tsquery('simple', ");
+        Self::placeholder(buf, n);
+        buf.push(')');
+    }
+
+    /// The type an aggregate is cast to, in a `CAST(... AS type)`.
+    fn cast_type(ty: ColumnType) -> String {
+        Self::type_name(ty, false)
+    }
+
+    /// Rewrites a user's search text into the engine's query syntax.
+    fn full_text_query(text: &str) -> String {
+        text.to_string()
+    }
+
+    /// Every statement that creates index `i`, full-text or not.
+    fn index_statements(table: &str, i: &Index) -> Vec<String> {
+        if i.full_text {
+            Self::create_full_text(table, i)
+        } else {
+            vec![Self::create_index(table, i)]
+        }
+    }
+
+    /// Every statement that drops index `i`, full-text or not.
+    fn drop_index_statements(table: &str, i: &Index) -> Vec<String> {
+        if i.full_text {
+            Self::drop_full_text(table, &i.name)
+        } else {
+            vec![Self::drop_index(table, &i.name)]
+        }
     }
 
     /// `CONSTRAINT name FOREIGN KEY (...) REFERENCES t (...) ON DELETE ...`.
@@ -469,6 +572,41 @@ impl Dialect for MySql {
         Self::quote(&mut s, table);
         s
     }
+
+    fn drop_check(table: &str, name: &str) -> String {
+        let mut s = String::from("ALTER TABLE ");
+        Self::quote(&mut s, table);
+        s.push_str(" DROP CHECK ");
+        Self::quote(&mut s, name);
+        s
+    }
+
+    fn cast_type(ty: ColumnType) -> String {
+        match ty {
+            ColumnType::SmallInt | ColumnType::Int | ColumnType::BigInt => "SIGNED".into(),
+            ColumnType::Real | ColumnType::Double => "DOUBLE".into(),
+            other => Self::type_name(other, false),
+        }
+    }
+
+    fn create_full_text(table: &str, i: &Index) -> Vec<String> {
+        let mut s = String::from("CREATE FULLTEXT INDEX ");
+        Self::quote(&mut s, &i.name);
+        s.push_str(" ON ");
+        Self::quote(&mut s, table);
+        s.push_str(" (");
+        Self::quote_list(&mut s, &i.columns);
+        s.push(')');
+        vec![s]
+    }
+
+    fn full_text_match(buf: &mut String, column: &str, _index: &str, n: usize) {
+        buf.push_str("MATCH (");
+        Self::quote(buf, column);
+        buf.push_str(") AGAINST (");
+        Self::placeholder(buf, n);
+        buf.push_str(" IN NATURAL LANGUAGE MODE)");
+    }
 }
 
 /// SQLite 3.35 or newer.
@@ -550,6 +688,74 @@ impl Dialect for Sqlite {
 
     fn alter_column(_table: &str, _c: &Column, _ty: &str, _t: bool, _n: bool) -> Vec<String> {
         unreachable!("SQLite alters a column by rebuilding its table")
+    }
+
+    /// An FTS5 table over the column, with the content left in the model's
+    /// table (`content=`) and triggers that keep the index in step with it.
+    fn create_full_text(table: &str, i: &Index) -> Vec<String> {
+        let fts = &i.name;
+        let col = &i.columns[0];
+        let (mut q_fts, mut q_table, mut q_col) = (String::new(), String::new(), String::new());
+        Self::quote(&mut q_fts, fts);
+        Self::quote(&mut q_table, table);
+        Self::quote(&mut q_col, col);
+        let lit_table = table.replace('\'', "''");
+        let trigger = |suffix: &str| {
+            let mut s = String::new();
+            Self::quote(&mut s, &format!("{fts}_{suffix}"));
+            s
+        };
+        let add = format!("INSERT INTO {q_fts}(rowid, {q_col}) VALUES (new.rowid, new.{q_col});");
+        let remove = format!("INSERT INTO {q_fts}({q_fts}, rowid, {q_col}) VALUES ('delete', old.rowid, old.{q_col});");
+        vec![
+            format!("CREATE VIRTUAL TABLE {q_fts} USING fts5({q_col}, content='{lit_table}')"),
+            format!(
+                "CREATE TRIGGER {} AFTER INSERT ON {q_table} BEGIN {add} END",
+                trigger("ai")
+            ),
+            format!(
+                "CREATE TRIGGER {} AFTER DELETE ON {q_table} BEGIN {remove} END",
+                trigger("ad")
+            ),
+            format!(
+                "CREATE TRIGGER {} AFTER UPDATE ON {q_table} BEGIN {remove} {add} END",
+                trigger("au")
+            ),
+            format!("INSERT INTO {q_fts}({q_fts}) VALUES ('rebuild')"),
+        ]
+    }
+
+    fn drop_full_text(_table: &str, name: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for suffix in ["ai", "ad", "au"] {
+            let mut s = String::from("DROP TRIGGER IF EXISTS ");
+            Self::quote(&mut s, &format!("{name}_{suffix}"));
+            out.push(s);
+        }
+        let mut s = String::from("DROP TABLE IF EXISTS ");
+        Self::quote(&mut s, name);
+        out.push(s);
+        out
+    }
+
+    fn full_text_match(buf: &mut String, _column: &str, index: &str, n: usize) {
+        buf.push_str("rowid IN (SELECT rowid FROM ");
+        Self::quote(buf, index);
+        buf.push_str(" WHERE ");
+        Self::quote(buf, index);
+        buf.push_str(" MATCH ");
+        Self::placeholder(buf, n);
+        buf.push(')');
+    }
+
+    /// Each word becomes a quoted FTS5 string, so punctuation in the search
+    /// text is searched for rather than parsed as query syntax. Words are
+    /// ANDed, as `websearch_to_tsquery` does.
+    fn full_text_query(text: &str) -> String {
+        text.split_whitespace()
+            .map(|w| format!("\"{}\"", w.replace('"', "\"\"")))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }
 

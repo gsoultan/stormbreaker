@@ -159,3 +159,50 @@ fn locking_reads() {
     assert!(sql.ends_with("FOR SHARE NOWAIT"), "{sql}");
     assert!(User::query().for_update().to_sql::<Sqlite>().is_err());
 }
+
+#[derive(Model, Debug, Clone, PartialEq)]
+#[storm(table = "posts", check(name = "posts_votes_check", expr = "votes >= 0"))]
+struct Post {
+    #[storm(primary_key, auto_increment)]
+    id: i64,
+    #[storm(fulltext)]
+    body: String,
+    #[storm(default = "0")]
+    votes: i32,
+}
+
+#[test]
+fn full_text_match_per_dialect() {
+    let q = Post::query().filter(Post::BODY.matches("rust \"orm\""));
+    let (pg, pg_args) = q.to_sql::<Postgres>().unwrap();
+    assert!(
+        pg.ends_with("WHERE to_tsvector('simple', \"body\") @@ websearch_to_tsquery('simple', $1)"),
+        "{pg}"
+    );
+    assert_eq!(pg_args, [stormbreaker::Value::Text("rust \"orm\"".into())]);
+    let (my, _) = q.to_sql::<MySql>().unwrap();
+    assert!(
+        my.ends_with("WHERE MATCH (`body`) AGAINST (? IN NATURAL LANGUAGE MODE)"),
+        "{my}"
+    );
+    let (lite, lite_args) = q.to_sql::<Sqlite>().unwrap();
+    assert!(
+        lite.ends_with("WHERE rowid IN (SELECT rowid FROM \"posts_body_fts\" WHERE \"posts_body_fts\" MATCH ?1)"),
+        "{lite}"
+    );
+    // Each word quoted, so FTS5 syntax in the search text is searched for.
+    assert_eq!(
+        lite_args,
+        [stormbreaker::Value::Text("\"rust\" \"\"\"orm\"\"\"".into())]
+    );
+}
+
+#[test]
+fn checks_and_full_text_in_the_table_definition() {
+    let t = Post::TABLE.to_table();
+    assert_eq!(t.checks.len(), 1);
+    assert_eq!(t.checks[0].expr, "votes >= 0");
+    let fts = t.indexes.iter().find(|i| i.full_text).expect("a full-text index");
+    assert_eq!(fts.name, "posts_body_fts");
+    assert_eq!(Post::TABLE.columns[2].default, Some("0"));
+}

@@ -56,8 +56,8 @@ pub mod value;
 
 pub use error::{ConstraintError, ConstraintKind, DecodeError, Error, Result};
 pub use executor::{Database, Executor, Transaction};
-pub use model::{Crud, Hooks, Model, OnConflict};
-pub use query::{AnyCol, Assign, Col, LockWait, Order, Pred, Select};
+pub use model::{Crud, Hooks, Model, OnConflict, Tracked};
+pub use query::{AnyCol, Assign, Col, LockWait, Order, Pred, Select, WithMany, WithOne};
 pub use stormbreaker_macros::Model;
 pub use value::{Row, SqlType, Value};
 
@@ -65,7 +65,7 @@ pub use value::{Row, SqlType, Value};
 pub mod prelude {
     pub use crate::dialect::{Dialect, MySql, Postgres, Sqlite};
     pub use crate::executor::{Database, Executor, Transaction};
-    pub use crate::model::{Crud, Hooks, Model, OnConflict};
+    pub use crate::model::{Crud, Hooks, Model, OnConflict, Tracked};
     pub use crate::query::Pred;
     pub use stormbreaker_macros::Model;
 }

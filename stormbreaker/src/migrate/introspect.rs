@@ -3,7 +3,7 @@
 use crate::dialect::{Dialect, Postgres, Sqlite};
 use crate::error::{Error, Result};
 use crate::executor::Executor;
-use crate::schema::{Column, ForeignKey, Index, Table};
+use crate::schema::{Check, Column, ForeignKey, Index, Table};
 use crate::value::{SqlType, Value};
 
 /// A dialect whose catalogue stormbreaker can read.
@@ -30,21 +30,109 @@ fn opt_text(v: Value) -> Result<Option<String>> {
     Ok(Option::<String>::from_value(v)?)
 }
 
+/// The `CONSTRAINT "name" CHECK (...)` clauses of a CREATE TABLE statement,
+/// which is the only place SQLite keeps them.
+fn sqlite_checks(create: &str) -> Vec<Check> {
+    let mut out = Vec::new();
+    let upper = create.to_ascii_uppercase();
+    let mut from = 0;
+    while let Some(at) = upper[from..].find("CONSTRAINT ").map(|i| i + from) {
+        from = at + 11;
+        let rest = &create[from..];
+        let (name, after) = match rest.strip_prefix('"') {
+            Some(r) => match r.find('"') {
+                Some(end) => (&r[..end], &r[end + 1..]),
+                None => break,
+            },
+            None => match rest.find(char::is_whitespace) {
+                Some(end) => (&rest[..end], &rest[end..]),
+                None => break,
+            },
+        };
+        let after_t = after.trim_start();
+        if !after_t.to_ascii_uppercase().starts_with("CHECK") {
+            continue;
+        }
+        let body = after_t[5..].trim_start();
+        if !body.starts_with('(') {
+            continue;
+        }
+        let mut depth = 0;
+        let mut end = None;
+        for (i, ch) in body.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(end) = end {
+            out.push(Check {
+                name: name.to_string(),
+                expr: body[1..end].to_string(),
+            });
+        }
+    }
+    out
+}
+
+/// The column of a `to_tsvector(config, column)` index definition, as
+/// `pg_get_indexdef` prints it.
+fn tsvector_column(def: &str) -> Option<String> {
+    let at = def.find("to_tsvector(")? + "to_tsvector(".len();
+    let rest = &def[at..];
+    let args = &rest[..rest.find(')')?];
+    let col = args.rsplit(',').next()?.trim();
+    Some(col.trim_matches('"').replace("\"\"", "\""))
+}
+
+/// `content='x'` from an FTS5 declaration.
+fn fts5_option<'a>(sql: &'a str, key: &str) -> Option<&'a str> {
+    let at = sql.find(&format!("{key}='"))? + key.len() + 2;
+    let end = sql[at..].find('\'')?;
+    Some(&sql[at..at + end])
+}
+
 impl Introspect for Sqlite {
     fn tables<E: Executor<Dialect = Self> + ?Sized>(db: &E) -> Result<Vec<Table>> {
-        let names = db
+        let all = db
             .query(
-                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name",
+                "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\' ORDER BY name",
                 &[],
             )
             ?;
+        // Full-text indexes are FTS5 virtual tables (plus the shadow
+        // tables FTS5 keeps beside them): they belong to their content
+        // table as an index, not to the schema as tables.
+        let mut names = Vec::new();
+        let mut fts: Vec<(String, String, String)> = Vec::new(); // (index, table, column)
+        let mut virtuals: Vec<String> = Vec::new();
+        for r in all {
+            let mut it = r.into_iter();
+            let name = text(it.next().unwrap_or(Value::Null(crate::schema::ColumnType::Text)))?;
+            let sql = it.next().map(opt_text).transpose()?.flatten().unwrap_or_default();
+            if sql.to_ascii_uppercase().starts_with("CREATE VIRTUAL TABLE") {
+                if let Some(table) = fts5_option(&sql, "content") {
+                    let column = sql
+                        .split_once("fts5(")
+                        .map(|(_, r)| r.split(',').next().unwrap_or("").trim().trim_matches('"').to_string())
+                        .unwrap_or_default();
+                    fts.push((name.clone(), table.to_string(), column));
+                }
+                virtuals.push(name);
+            } else {
+                names.push(name);
+            }
+        }
+        names.retain(|n| !virtuals.iter().any(|v| n.starts_with(&format!("{v}_"))));
         let mut out = Vec::new();
-        for r in names {
-            let name = text(
-                r.into_iter()
-                    .next()
-                    .unwrap_or(Value::Null(crate::schema::ColumnType::Text)),
-            )?;
+        for name in names {
             let arg = [Value::Text(name.clone())];
             let cols = db.query(
                 "SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?1) ORDER BY cid",
@@ -53,15 +141,15 @@ impl Introspect for Sqlite {
             // Whether the table was declared AUTOINCREMENT, which is the
             // only way SQLite records it.
             let sql = db.query("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?1", &arg)?;
-            let create = sql
+            let create_sql = sql
                 .into_iter()
                 .next()
                 .and_then(|r| r.into_iter().next())
                 .map(opt_text)
                 .transpose()?
                 .flatten()
-                .unwrap_or_default()
-                .to_ascii_uppercase();
+                .unwrap_or_default();
+            let create = create_sql.to_ascii_uppercase();
             let mut columns = Vec::new();
             for c in cols {
                 let mut it = c.into_iter();
@@ -139,6 +227,16 @@ impl Introspect for Sqlite {
                     columns,
                     unique,
                     predicate,
+                    full_text: false,
+                });
+            }
+            for (iname, _, col) in fts.iter().filter(|(_, t, _)| *t == name) {
+                indexes.push(Index {
+                    name: iname.clone(),
+                    columns: vec![col.clone()],
+                    unique: false,
+                    predicate: None,
+                    full_text: true,
                 });
             }
             indexes.sort_by(|a, b| a.name.cmp(&b.name));
@@ -173,11 +271,13 @@ impl Introspect for Sqlite {
                 }
             }
             let foreign_keys = foreign_keys.into_iter().map(|(_, f)| f).collect();
+            let checks = sqlite_checks(&create_sql);
             out.push(Table {
                 name,
                 columns,
                 indexes,
                 foreign_keys,
+                checks,
             });
         }
         Ok(out)
@@ -217,6 +317,7 @@ impl Introspect for Postgres {
                 columns: Vec::new(),
                 indexes: Vec::new(),
                 foreign_keys: Vec::new(),
+                checks: Vec::new(),
             });
         }
         let cols = db.query(
@@ -293,8 +394,70 @@ impl Introspect for Postgres {
                         columns: vec![col],
                         unique,
                         predicate,
+                        full_text: false,
                     }),
                 }
+            }
+        }
+        // Expression indexes, which the query above leaves out: a full-text
+        // index is a GIN index over to_tsvector(...) of one column.
+        let exprs = db.query(
+            "SELECT tc.relname::text, ic.relname::text, pg_get_indexdef(ix.indexrelid) \
+                 FROM pg_index ix \
+                 JOIN pg_class ic ON ic.oid = ix.indexrelid \
+                 JOIN pg_class tc ON tc.oid = ix.indrelid \
+                 JOIN pg_namespace n ON n.oid = tc.relnamespace \
+                 WHERE n.nspname = current_schema() AND NOT ix.indisprimary AND 0 = ANY (ix.indkey::int2[]) \
+                 ORDER BY 1, 2",
+            &[],
+        )?;
+        for r in exprs {
+            let mut it = r.into_iter();
+            let mut next = || {
+                it.next()
+                    .ok_or_else(|| Error::Unsupported("short catalogue row".into()))
+            };
+            let table = text(next()?)?;
+            let iname = text(next()?)?;
+            let def = text(next()?)?;
+            let Some(column) = tsvector_column(&def) else {
+                continue;
+            };
+            if let Some(t) = out.iter_mut().find(|t| t.name == table) {
+                t.indexes.push(Index {
+                    name: iname,
+                    columns: vec![column],
+                    unique: false,
+                    predicate: None,
+                    full_text: true,
+                });
+            }
+        }
+        let checks = db.query(
+            "SELECT t.relname::text, c.conname::text, pg_get_constraintdef(c.oid) \
+                 FROM pg_constraint c \
+                 JOIN pg_class t ON t.oid = c.conrelid \
+                 JOIN pg_namespace n ON n.oid = t.relnamespace \
+                 WHERE c.contype = 'c' AND n.nspname = current_schema() \
+                 ORDER BY 1, 2",
+            &[],
+        )?;
+        for r in checks {
+            let mut it = r.into_iter();
+            let mut next = || {
+                it.next()
+                    .ok_or_else(|| Error::Unsupported("short catalogue row".into()))
+            };
+            let table = text(next()?)?;
+            let name = text(next()?)?;
+            let def = text(next()?)?;
+            let expr = def
+                .strip_prefix("CHECK ")
+                .unwrap_or(&def)
+                .trim_end_matches(" NOT VALID")
+                .to_string();
+            if let Some(t) = out.iter_mut().find(|t| t.name == table) {
+                t.checks.push(Check { name, expr });
             }
         }
         let fks = db.query(

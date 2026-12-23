@@ -21,10 +21,12 @@ A compile-time ORM for Rust — a port of [storm](https://github.com/gsoultan/st
 
 ## Status
 
-**Phases 1 and 2 of the port.** PostgreSQL and SQLite at run time, with
-guarded migrations; MySQL SQL and DDL rendering. Upsert, bulk insert, soft
-delete, row locking, foreign keys, statement and lifecycle hooks, and uuid,
-time, json and decimal columns. See [docs/PORT-PLAN.md](docs/PORT-PLAN.md)
+**Phases 1 to 3 of the port.** PostgreSQL (on [dbio](https://github.com/gsoultan/dbio))
+and SQLite (on rusqlite) at run time, with guarded migrations; MySQL SQL and
+DDL rendering. Upsert, bulk insert, soft delete, row locking, foreign keys,
+CHECK constraints and defaults, full-text search, dirty tracking, aggregates,
+relations, statement and lifecycle hooks, and uuid, time, json and decimal
+columns. The API is blocking, as storm's is. See [docs/PORT-PLAN.md](docs/PORT-PLAN.md)
 for what is ported, what is next, and how storm's design maps to Rust.
 
 ## Example
@@ -107,6 +109,44 @@ let jobs = Job::query().filter(Job::STATE.eq("ready")).limit(10).for_update().sk
 
 Wrap any database in `hooks::Hooked` to see (or refuse) every statement it
 sends, for logging, tracing and metrics.
+
+### Search, aggregates, relations and dirty tracking
+
+```rust
+#[derive(Model, Debug, Clone)]
+#[storm(table = "teams", check(name = "teams_size_check", expr = "size >= 0"))]
+struct Team {
+    #[storm(primary_key, auto_increment)]
+    id: i64,
+    name: String,
+    #[storm(default = "0")]
+    size: i32,
+}
+
+#[derive(Model, Debug, Clone)]
+#[storm(table = "players")]
+struct Player {
+    #[storm(primary_key, auto_increment)]
+    id: i64,
+    #[storm(references = "teams(id)", on_delete = "cascade")]
+    team_id: i64,
+    score: i32,
+    #[storm(fulltext)] // GIN on PostgreSQL, FULLTEXT on MySQL, FTS5 on SQLite
+    bio: String,
+}
+
+let hits = Player::query().filter(Player::BIO.matches("rust compiler")).all(&db)?;
+let total: Option<i32> = Player::query().sum(&db, Player::SCORE)?;
+let per_team: Vec<(i64, i64)> = Player::query().count_by(&db, Player::TEAM_ID)?;
+
+// Two queries, however many teams.
+let teams: Vec<(Team, Vec<Player>)> = Team::query().with_many(Player::TEAM_ID).all(&db)?;
+
+// Only the changed columns are written.
+let mut p = Tracked::new(Player::get(&db, 1)?);
+p.score += 10;
+p.save(&db)?; // UPDATE "players" SET "score" = ? WHERE "id" = ?
+```
 
 ### Migrations
 
