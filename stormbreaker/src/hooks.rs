@@ -34,6 +34,9 @@ use crate::value::{Row, Value};
 pub enum Kind {
     Query,
     Execute,
+    /// A bulk load through `copy_from`. The statement's `sql` describes it
+    /// (`COPY "t" ("a", "b")`); `args` is empty, as the rows can be many.
+    Copy,
 }
 
 /// A statement about to be sent.
@@ -149,6 +152,29 @@ impl<E: Executor> Executor for Hooked<E> {
             },
             |n: &u64| *n,
             || self.inner.execute(sql, args),
+        )
+    }
+
+    fn copy_from(&self, table: &str, columns: &[&str], rows: &[Vec<Value>]) -> Result<u64> {
+        let mut sql = String::from("COPY ");
+        <E::Dialect as crate::dialect::Dialect>::quote(&mut sql, table);
+        sql.push_str(" (");
+        for (i, c) in columns.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            <E::Dialect as crate::dialect::Dialect>::quote(&mut sql, c);
+        }
+        sql.push(')');
+        around(
+            &*self.hooks,
+            Statement {
+                kind: Kind::Copy,
+                sql: &sql,
+                args: &[],
+            },
+            |n: &u64| *n,
+            || self.inner.copy_from(table, columns, rows),
         )
     }
 }

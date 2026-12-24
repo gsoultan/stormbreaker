@@ -148,10 +148,12 @@ pub trait Dialect: Send + Sync + 'static {
         vec![Self::drop_index(table, name)]
     }
 
-    /// Appends a full-text match of `column` against bound placeholder `n`.
-    /// `index` is the name of the column's full-text index.
-    fn full_text_match(buf: &mut String, column: &str, _index: &str, n: usize) {
+    /// Appends a full-text match of `column` (qualified by a table alias,
+    /// in a join) against bound placeholder `n`. `index` is the name of the
+    /// column's full-text index.
+    fn full_text_match(buf: &mut String, qualifier: Option<&str>, column: &str, _index: &str, n: usize) {
         buf.push_str("to_tsvector('simple', ");
+        qualify::<Self>(buf, qualifier);
         Self::quote(buf, column);
         buf.push_str(") @@ websearch_to_tsquery('simple', ");
         Self::placeholder(buf, n);
@@ -343,6 +345,14 @@ pub trait Dialect: Send + Sync + 'static {
         let mut s = String::from("DROP INDEX ");
         Self::quote(&mut s, name);
         s
+    }
+}
+
+/// `"alias".` before a column, when there is an alias.
+fn qualify<D: Dialect + ?Sized>(buf: &mut String, qualifier: Option<&str>) {
+    if let Some(q) = qualifier {
+        D::quote(buf, q);
+        buf.push('.');
     }
 }
 
@@ -600,8 +610,9 @@ impl Dialect for MySql {
         vec![s]
     }
 
-    fn full_text_match(buf: &mut String, column: &str, _index: &str, n: usize) {
+    fn full_text_match(buf: &mut String, qualifier: Option<&str>, column: &str, _index: &str, n: usize) {
         buf.push_str("MATCH (");
+        qualify::<Self>(buf, qualifier);
         Self::quote(buf, column);
         buf.push_str(") AGAINST (");
         Self::placeholder(buf, n);
@@ -738,7 +749,8 @@ impl Dialect for Sqlite {
         out
     }
 
-    fn full_text_match(buf: &mut String, _column: &str, index: &str, n: usize) {
+    fn full_text_match(buf: &mut String, qualifier: Option<&str>, _column: &str, index: &str, n: usize) {
+        qualify::<Self>(buf, qualifier);
         buf.push_str("rowid IN (SELECT rowid FROM ");
         Self::quote(buf, index);
         buf.push_str(" WHERE ");

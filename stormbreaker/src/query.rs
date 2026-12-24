@@ -288,8 +288,16 @@ impl Expr {
         }
     }
 
-    fn render<D: Dialect>(&self, t: &TableDef, buf: &mut String, n: &mut usize) {
-        let col = |buf: &mut String, i: usize| D::quote(buf, t.columns[i].name);
+    /// Renders the condition. `q` qualifies every column with a table
+    /// alias, for a join.
+    fn render<D: Dialect>(&self, t: &TableDef, q: Option<&str>, buf: &mut String, n: &mut usize) {
+        let col = |buf: &mut String, i: usize| {
+            if let Some(q) = q {
+                D::quote(buf, q);
+                buf.push('.');
+            }
+            D::quote(buf, t.columns[i].name)
+        };
         match self {
             Expr::Cmp { col: c, op, arg } => {
                 col(buf, *c);
@@ -330,19 +338,19 @@ impl Expr {
                     if i > 0 {
                         buf.push_str(sep);
                     }
-                    x.render::<D>(t, buf, n);
+                    x.render::<D>(t, q, buf, n);
                 }
                 buf.push(')');
             }
             Expr::Not(x) => {
                 buf.push_str("NOT (");
-                x.render::<D>(t, buf, n);
+                x.render::<D>(t, q, buf, n);
                 buf.push(')');
             }
             Expr::Match { col: c, .. } => {
                 let name = t.columns[*c].name;
                 *n += 1;
-                D::full_text_match(buf, name, &format!("{}_{name}_fts", t.name), *n);
+                D::full_text_match(buf, q, name, &format!("{}_{name}_fts", t.name), *n);
             }
         }
     }
@@ -510,6 +518,8 @@ pub struct Select<M> {
     offset: Option<u64>,
     lock: Option<Lock>,
     deleted: Deleted,
+    /// The columns a projection selects; empty selects the whole row.
+    project: Vec<usize>,
     _m: PhantomData<fn() -> M>,
 }
 
@@ -522,6 +532,7 @@ impl<M> Clone for Select<M> {
             offset: self.offset,
             lock: self.lock,
             deleted: self.deleted,
+            project: self.project.clone(),
             _m: PhantomData,
         }
     }
@@ -536,6 +547,7 @@ impl<M> Default for Select<M> {
             offset: None,
             lock: None,
             deleted: Deleted::Exclude,
+            project: Vec::new(),
             _m: PhantomData,
         }
     }
@@ -641,6 +653,7 @@ impl<M: Model> Select<M> {
             None => false.hash(&mut h),
         }
         if matches!(kind, Kind::Select) {
+            self.project.hash(&mut h);
             self.order.hash(&mut h);
             self.limit.is_some().hash(&mut h);
             self.offset.is_some().hash(&mut h);
@@ -659,7 +672,16 @@ impl<M: Model> Select<M> {
         match kind {
             Kind::Select => {
                 s.push_str("SELECT ");
-                select_list::<D>(&mut s, t);
+                if self.project.is_empty() {
+                    select_list::<D>(&mut s, t);
+                } else {
+                    for (i, c) in self.project.iter().enumerate() {
+                        if i > 0 {
+                            s.push_str(", ");
+                        }
+                        D::quote(&mut s, t.columns[*c].name);
+                    }
+                }
                 s.push_str(" FROM ");
                 D::quote(&mut s, t.name);
             }
@@ -739,7 +761,7 @@ impl<M: Model> Select<M> {
         }
         if let Some(e) = &self.effective_filter() {
             s.push_str(" WHERE ");
-            e.render::<D>(t, &mut s, &mut n);
+            e.render::<D>(t, None, &mut s, &mut n);
         }
         if let Kind::CountBy(c) = kind {
             s.push_str(" GROUP BY ");
@@ -892,6 +914,35 @@ impl<M: Model> Select<M> {
                 Ok((T::from_value(v)?, i64::from_value(n)?))
             })
             .collect()
+    }
+
+    /// Only the given columns of each matching row, decoded as a value or a
+    /// tuple: `project(db, (User::ID, User::EMAIL))` returns
+    /// `Vec<(i64, String)>`. No model is built, so no hook runs.
+    pub fn project<E: Executor + ?Sized, C: Columns<M>>(&self, db: &E, cols: C) -> Result<Vec<C::Out>> {
+        let q = Select {
+            project: cols.indexes(),
+            ..self.clone()
+        };
+        let (sql, args) = q.build::<E::Dialect>(Kind::Select, &[])?;
+        db.query(&sql, &args)?.into_iter().map(C::decode).collect()
+    }
+
+    /// One column of each matching row.
+    pub fn pluck<E: Executor + ?Sized, T: SqlType>(&self, db: &E, col: Col<M, T>) -> Result<Vec<T>> {
+        self.project(db, col)
+    }
+
+    /// Joins `O` on `self_col = other_col`: each result pairs a row of `M`
+    /// with a row of `O`. Filters, order and limit on this query apply to
+    /// `M`; [`Join::filter_other`] and [`Join::order_by_other`] reach `O`.
+    pub fn join<O: Model, T: JoinKey<U>, U>(self, on: (Col<M, T>, Col<O, U>)) -> Join<M, O> {
+        Join::new(self, on.0.index, on.1.index, false)
+    }
+
+    /// A LEFT JOIN: every row of `M`, with its row of `O` or `None`.
+    pub fn left_join<O: Model, T: JoinKey<U>, U>(self, on: (Col<M, T>, Col<O, U>)) -> LeftJoin<M, O> {
+        LeftJoin(Join::new(self, on.0.index, on.1.index, true))
     }
 
     /// Loads, with each row, the rows of `C` whose foreign key `fk` holds
@@ -1135,5 +1186,314 @@ impl<M: Model, P: Model + Clone> WithOne<M, P> {
                 (r, p)
             })
             .collect())
+    }
+}
+
+/// Columns of `M` to project: one [`Col`], or a tuple of up to six.
+pub trait Columns<M> {
+    /// What each row decodes to.
+    type Out;
+    #[doc(hidden)]
+    fn indexes(&self) -> Vec<usize>;
+    #[doc(hidden)]
+    fn decode(row: crate::value::Row) -> Result<Self::Out>;
+}
+
+impl<M, A: SqlType> Columns<M> for Col<M, A> {
+    type Out = A;
+    fn indexes(&self) -> Vec<usize> {
+        vec![self.index]
+    }
+    fn decode(row: crate::value::Row) -> Result<A> {
+        let v = row.into_iter().next().ok_or(Error::NotFound)?;
+        Ok(A::from_value(v).map_err(|e| e.in_column("projection"))?)
+    }
+}
+
+macro_rules! tuple_columns {
+    ($($t:ident $i:tt),+) => {
+        impl<M, $($t: SqlType),+> Columns<M> for ($(Col<M, $t>,)+) {
+            type Out = ($($t,)+);
+            fn indexes(&self) -> Vec<usize> {
+                vec![$(self.$i.index),+]
+            }
+            fn decode(row: crate::value::Row) -> Result<Self::Out> {
+                let mut it = row.into_iter();
+                Ok(($($t::from_value(it.next().ok_or(Error::NotFound)?)?,)+))
+            }
+        }
+    };
+}
+
+tuple_columns!(A 0);
+tuple_columns!(A 0, B 1);
+tuple_columns!(A 0, B 1, C 2);
+tuple_columns!(A 0, B 1, C 2, D 3);
+tuple_columns!(A 0, B 1, C 2, D 3, E 4);
+tuple_columns!(A 0, B 1, C 2, D 3, E 4, F 5);
+
+/// Column types a join may compare: the same type, or one side nullable
+/// (a nullable foreign key against the key it references).
+pub trait JoinKey<U> {}
+impl<T> JoinKey<T> for T {}
+impl<T> JoinKey<T> for Option<T> {}
+impl<T> JoinKey<Option<T>> for T {}
+
+/// A two-table query: rows of `M` joined to rows of `O`. Start one with
+/// [`Select::join`]. Tables are aliased `t0` and `t1`, so a model can be
+/// joined to itself.
+#[derive(Debug)]
+pub struct Join<M, O> {
+    left: Select<M>,
+    other: Option<Expr>,
+    other_order: Vec<(usize, bool)>,
+    on: (usize, usize),
+    outer: bool,
+    _o: PhantomData<fn() -> O>,
+}
+
+impl<M, O> Clone for Join<M, O> {
+    fn clone(&self) -> Self {
+        Join {
+            left: self.left.clone(),
+            other: self.other.clone(),
+            other_order: self.other_order.clone(),
+            on: self.on,
+            outer: self.outer,
+            _o: PhantomData,
+        }
+    }
+}
+
+/// A LEFT JOIN: every row of `M`, with its row of `O` when there is one.
+/// Start one with [`Select::left_join`].
+#[derive(Debug)]
+pub struct LeftJoin<M, O>(Join<M, O>);
+
+impl<M, O> Clone for LeftJoin<M, O> {
+    fn clone(&self) -> Self {
+        LeftJoin(self.0.clone())
+    }
+}
+
+const ALIASES: (&str, &str) = ("t0", "t1");
+
+impl<M: Model, O: Model> Join<M, O> {
+    fn new(left: Select<M>, a: usize, b: usize, outer: bool) -> Self {
+        Join {
+            left,
+            other: None,
+            other_order: Vec::new(),
+            on: (a, b),
+            outer,
+            _o: PhantomData,
+        }
+    }
+
+    /// Adds a condition on `O`. In a LEFT JOIN it narrows which row of `O`
+    /// pairs with each row of `M`; it does not drop rows of `M`.
+    pub fn filter_other(mut self, p: Pred<O>) -> Self {
+        self.other = Some(and(self.other.take(), p.expr));
+        self
+    }
+
+    /// Orders by a column of `O`, after any order on `M`.
+    pub fn order_by_other(mut self, o: Order<O>) -> Self {
+        self.other_order.push((o.col, o.desc));
+        self
+    }
+
+    /// The condition on `O`, with its soft-delete predicate folded in.
+    fn other_filter(&self) -> Option<Expr> {
+        match O::TABLE.columns.iter().position(|c| c.soft_delete) {
+            Some(col) => Some(and(self.other.clone(), Expr::Null { col, negated: false })),
+            None => self.other.clone(),
+        }
+    }
+
+    fn shape(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        "join".hash(&mut h);
+        std::any::TypeId::of::<O>().hash(&mut h);
+        self.on.hash(&mut h);
+        self.outer.hash(&mut h);
+        self.left.shape(Kind::Select, &[]).hash(&mut h);
+        match &self.other_filter() {
+            Some(e) => {
+                true.hash(&mut h);
+                e.shape(&mut h);
+            }
+            None => false.hash(&mut h),
+        }
+        self.other_order.hash(&mut h);
+        h.finish()
+    }
+
+    fn render<D: Dialect>(&self) -> String {
+        let (a, b) = ALIASES;
+        let (lt, rt) = (M::TABLE, O::TABLE);
+        let mut s = String::from("SELECT ");
+        for (alias, t, first) in [(a, lt, true), (b, rt, false)] {
+            for (i, c) in t.columns.iter().enumerate() {
+                if i > 0 || !first {
+                    s.push_str(", ");
+                }
+                D::quote(&mut s, alias);
+                s.push('.');
+                D::quote(&mut s, c.name);
+            }
+        }
+        s.push_str(" FROM ");
+        D::quote(&mut s, lt.name);
+        s.push_str(" AS ");
+        D::quote(&mut s, a);
+        s.push_str(if self.outer { " LEFT JOIN " } else { " JOIN " });
+        D::quote(&mut s, rt.name);
+        s.push_str(" AS ");
+        D::quote(&mut s, b);
+        s.push_str(" ON ");
+        D::quote(&mut s, a);
+        s.push('.');
+        D::quote(&mut s, lt.columns[self.on.0].name);
+        s.push_str(" = ");
+        D::quote(&mut s, b);
+        s.push('.');
+        D::quote(&mut s, rt.columns[self.on.1].name);
+        let mut n = 0usize;
+        // Conditions on O go in ON, so a LEFT JOIN keeps rows of M that no
+        // row of O matches.
+        if let Some(e) = &self.other_filter() {
+            s.push_str(" AND ");
+            e.render::<D>(rt, Some(b), &mut s, &mut n);
+        }
+        if let Some(e) = &self.left.effective_filter() {
+            s.push_str(" WHERE ");
+            e.render::<D>(lt, Some(a), &mut s, &mut n);
+        }
+        let order = self
+            .left
+            .order
+            .iter()
+            .map(|(c, d)| (a, lt.columns[*c].name, *d))
+            .chain(self.other_order.iter().map(|(c, d)| (b, rt.columns[*c].name, *d)));
+        for (i, (alias, col, desc)) in order.enumerate() {
+            s.push_str(if i == 0 { " ORDER BY " } else { ", " });
+            D::quote(&mut s, alias);
+            s.push('.');
+            D::quote(&mut s, col);
+            if desc {
+                s.push_str(" DESC");
+            }
+        }
+        if self.left.limit.is_some() {
+            s.push_str(" LIMIT ");
+            n += 1;
+            D::placeholder(&mut s, n);
+        }
+        if self.left.offset.is_some() {
+            if self.left.limit.is_none() {
+                D::no_limit(&mut s);
+            }
+            s.push_str(" OFFSET ");
+            n += 1;
+            D::placeholder(&mut s, n);
+        }
+        s
+    }
+
+    fn build<D: Dialect>(&self) -> Result<(std::sync::Arc<str>, Vec<Value>)> {
+        if self.left.lock.is_some() {
+            return Err(Error::Unsupported("row locks on a join".into()));
+        }
+        let unindexed = self
+            .left
+            .filter
+            .as_ref()
+            .and_then(|e| e.unindexed_match(M::TABLE))
+            .or_else(|| self.other.as_ref().and_then(|e| e.unindexed_match(O::TABLE)));
+        if let Some(c) = unindexed {
+            return Err(Error::Unsupported(format!(
+                "{c} has no full-text index; mark it #[storm(fulltext)]"
+            )));
+        }
+        let sql = cache::sql_for::<M, D>(self.shape(), || self.render::<D>());
+        let mut args = Vec::new();
+        if let Some(e) = &self.other_filter() {
+            e.bind::<D>(&mut args);
+        }
+        if let Some(e) = &self.left.effective_filter() {
+            e.bind::<D>(&mut args);
+        }
+        if let Some(l) = self.left.limit {
+            args.push(Value::I64(l.min(i64::MAX as u64) as i64));
+        }
+        if let Some(o) = self.left.offset {
+            args.push(Value::I64(o.min(i64::MAX as u64) as i64));
+        }
+        Ok((sql, args))
+    }
+
+    /// The SELECT statement and its arguments, for dialect `D`.
+    pub fn to_sql<D: Dialect>(&self) -> Result<(String, Vec<Value>)> {
+        let (s, a) = self.build::<D>()?;
+        Ok((s.to_string(), a))
+    }
+
+    /// Rows split into the `M` half and the `O` half, the `O` half `None`
+    /// when the outer join found no row (its key is NULL).
+    fn rows<E: Executor + ?Sized>(&self, db: &E) -> Result<Vec<(M, Option<O>)>> {
+        let (sql, args) = self.build::<E::Dialect>()?;
+        let split = M::TABLE.columns.len();
+        let okey = O::TABLE.primary_key().map(|(i, _)| i);
+        let mut out = Vec::new();
+        for mut row in db.query(&sql, &args)? {
+            let right = row.split_off(split);
+            let missing = match okey {
+                Some(k) => right[k].is_null(),
+                None => right.iter().all(Value::is_null),
+            };
+            let mut m = M::from_row(row)?;
+            m.__after_find(db)?;
+            let o = if missing {
+                None
+            } else {
+                let mut o = O::from_row(right)?;
+                o.__after_find(db)?;
+                Some(o)
+            };
+            out.push((m, o));
+        }
+        Ok(out)
+    }
+
+    /// Every matching pair.
+    pub fn all<E: Executor + ?Sized>(&self, db: &E) -> Result<Vec<(M, O)>> {
+        Ok(self
+            .rows(db)?
+            .into_iter()
+            .filter_map(|(m, o)| o.map(|o| (m, o)))
+            .collect())
+    }
+}
+
+impl<M: Model, O: Model> LeftJoin<M, O> {
+    /// Narrows which row of `O` pairs with each row of `M`.
+    pub fn filter_other(self, p: Pred<O>) -> Self {
+        LeftJoin(self.0.filter_other(p))
+    }
+
+    /// Orders by a column of `O`, after any order on `M`.
+    pub fn order_by_other(self, o: Order<O>) -> Self {
+        LeftJoin(self.0.order_by_other(o))
+    }
+
+    /// The SELECT statement and its arguments, for dialect `D`.
+    pub fn to_sql<D: Dialect>(&self) -> Result<(String, Vec<Value>)> {
+        self.0.to_sql::<D>()
+    }
+
+    /// Every matching row of `M`, with its row of `O` or `None`.
+    pub fn all<E: Executor + ?Sized>(&self, db: &E) -> Result<Vec<(M, Option<O>)>> {
+        self.0.rows(db)
     }
 }

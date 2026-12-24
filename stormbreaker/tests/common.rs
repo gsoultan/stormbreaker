@@ -136,7 +136,7 @@ impl StatementHooks for Counter {
     fn after(&self, s: &Statement<'_>, _o: &Outcome) {
         match s.kind {
             Kind::Query => self.queries.fetch_add(1, Ordering::SeqCst),
-            Kind::Execute => self.executes.fetch_add(1, Ordering::SeqCst),
+            Kind::Execute | Kind::Copy => self.executes.fetch_add(1, Ordering::SeqCst),
         };
     }
 }

@@ -21,11 +21,12 @@ A compile-time ORM for Rust — a port of [storm](https://github.com/gsoultan/st
 
 ## Status
 
-**Phases 1 to 3 of the port.** PostgreSQL (on [dbio](https://github.com/gsoultan/dbio))
+**Phases 1 to 3b of the port.** PostgreSQL (on [dbio](https://github.com/gsoultan/dbio))
 and SQLite (on rusqlite) at run time, with guarded migrations; MySQL SQL and
 DDL rendering. Upsert, bulk insert, soft delete, row locking, foreign keys,
 CHECK constraints and defaults, full-text search, dirty tracking, aggregates,
-relations, statement and lifecycle hooks, and uuid, time, json and decimal
+relations, two-table joins, projections, raw SQL with `sql!`, bulk load
+with `copy_from`, statement and lifecycle hooks, and uuid, time, json and decimal
 columns. The API is blocking, as storm's is. See [docs/PORT-PLAN.md](docs/PORT-PLAN.md)
 for what is ported, what is next, and how storm's design maps to Rust.
 
@@ -146,6 +147,34 @@ let teams: Vec<(Team, Vec<Player>)> = Team::query().with_many(Player::TEAM_ID).a
 let mut p = Tracked::new(Player::get(&db, 1)?);
 p.score += 10;
 p.save(&db)?; // UPDATE "players" SET "score" = ? WHERE "id" = ?
+```
+
+### Joins, projections, raw SQL and bulk load
+
+```rust
+// A join pairs rows; a left join keeps the rows with no match.
+let rows: Vec<(Player, Team)> = Player::query()
+    .filter(Player::SCORE.gt(10))
+    .join((Player::TEAM_ID, Team::ID))
+    .filter_other(Team::NAME.eq("Owls"))
+    .all(&db)?;
+let all: Vec<(Player, Option<Team>)> = Player::query().left_join((Player::TEAM_ID, Team::ID)).all(&db)?;
+
+// Only some columns, typed.
+let names: Vec<String> = Player::query().pluck(&db, Player::NAME)?;
+let pairs: Vec<(String, i32)> = Player::query().project(&db, (Player::NAME, Player::SCORE))?;
+
+// Raw SQL: values are always bound, and the placeholder count is checked
+// when it compiles.
+let busy: Vec<(String, i64)> = sql!(
+    "SELECT t.name, COUNT(p.id) FROM teams t JOIN players p ON p.team_id = t.id \
+     GROUP BY t.name HAVING COUNT(p.id) > {}",
+    10i64
+)
+.query_as(&db)?;
+
+// Bulk load: binary COPY on PostgreSQL, batched INSERTs elsewhere.
+Player::copy_from(&players, &db)?;
 ```
 
 ### Migrations
