@@ -15,3 +15,11 @@ proc-macro = true
 proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", features = ["full"] }
+rusqlite = { version = "0.44", features = ["bundled"], optional = true }
+dbio-postgres = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", default-features = false, optional = true }
+
+[features]
+# Check `sql!` statements at compile time against the database that
+# STORMBREAKER_CHECK_URL names (unset: no check).
+check-sqlite = ["dep:rusqlite"]
+check-postgres = ["dep:dbio-postgres"]

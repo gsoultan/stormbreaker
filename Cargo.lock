@@ -660,8 +660,10 @@ dependencies = [
 name = "stormbreaker-macros"
 version = "0.1.0"
 dependencies = [
+ "dbio-postgres",
  "proc-macro2",
  "quote",
+ "rusqlite",
  "syn 2.0.119",
 ]
 

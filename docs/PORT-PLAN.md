@@ -78,10 +78,19 @@ Checked against storm `main` at `ad7b640` (still no storm commits since phase 2)
 - [x] Projections: `pluck(db, Col)` returns `Vec<T>`, and `project(db, (A, B, ...))` returns typed tuples of up to six columns, with no model built.
 - [x] `sql!`: raw SQL whose values are always bound. The macro checks at compile time that the SQL is a literal, that placeholders and values line up, and that no placeholder sits inside a quoted string; the dialect's placeholders are written in when it runs. `query_as::<(A, B)>`, `models::<M>` and `execute`.
 
-### Phase 3c — still to come
+### Phase 3c — grouping, unions, many-to-many, checked raw SQL
 
-- `HAVING`, unions, top-N per group, anti-joins, many-to-many and joins of more than two tables in the builder (until then, `sql!`).
-- Checking `sql!` against a dev database at build time (a `PREPARE`, as storm's generator does), and using one as a join source.
+Checked against storm `main` at `ad7b640` (still no storm commits since phase 2).
+
+- [x] Grouping with `HAVING`: `query().group_by(Col)` then `count`, `sum`, `avg`, `min` or `max` per group, as `Vec<(key, value)>` in key order. `having(Aggregate::count().ge(2))` and `having(Aggregate::sum(Col).gt(x))` add up with `AND`; compared values are widened to the aggregate's cast type so PostgreSQL sees matching types. `limit` caps the groups. Soft-deleted rows are left out.
+- [x] Unions: `a.union(b)`, `a.union_all(b)`, chained, with `order_by`, `limit`, `offset` and `count` over the combined rows. Each side sits in its own subquery, so its own filter, order and limit hold on every engine.
+- [x] Many-to-many: `with_many_through(Link::LEFT, Link::RIGHT, Target::KEY)` returns `Vec<(M, Vec<C>)>` in three queries (parents, link pairs only, targets), keys in chunks of 1000, with `children(|q| ...)` to filter or order the targets.
+- [x] `sql!` checked at build time: with the `check-sqlite` or `check-postgres` feature and `STORMBREAKER_CHECK_URL` set (`sqlite:dev.db`, relative to the crate, or `postgres://...`), each statement is prepared, never run, on that database. A wrong table or column, a syntax error or a placeholder count the engine disagrees with fails the build. SQLite files are opened read-only. Unset, nothing is checked. Cargo does not see schema changes, so rebuild (`cargo clean -p <crate>` or touch the file) after migrating the dev database.
+
+### Later — reads still to come
+
+- Top-N per group, anti-joins (`NOT EXISTS`) and joins of more than two tables in the builder (until then, `sql!`).
+- Result-column checking for `sql!` (the tuple type against the prepared statement's columns), and a `sql!` statement as a join source.
 - Pipelined batches.
 
 ### Phase 4 — more engines

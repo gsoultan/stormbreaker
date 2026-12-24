@@ -21,11 +21,13 @@ A compile-time ORM for Rust — a port of [storm](https://github.com/gsoultan/st
 
 ## Status
 
-**Phases 1 to 3b of the port.** PostgreSQL (on [dbio](https://github.com/gsoultan/dbio))
+**Phases 1 to 3c of the port.** PostgreSQL (on [dbio](https://github.com/gsoultan/dbio))
 and SQLite (on rusqlite) at run time, with guarded migrations; MySQL SQL and
 DDL rendering. Upsert, bulk insert, soft delete, row locking, foreign keys,
 CHECK constraints and defaults, full-text search, dirty tracking, aggregates,
-relations, two-table joins, projections, raw SQL with `sql!`, bulk load
+relations (including many-to-many), two-table joins, projections, grouping
+with `HAVING`, unions, raw SQL with `sql!` (optionally checked against a
+dev database at build time), bulk load
 with `copy_from`, statement and lifecycle hooks, and uuid, time, json and decimal
 columns. The API is blocking, as storm's is. See [docs/PORT-PLAN.md](docs/PORT-PLAN.md)
 for what is ported, what is next, and how storm's design maps to Rust.
@@ -177,6 +179,35 @@ let busy: Vec<(String, i64)> = sql!(
 Player::copy_from(&players, &db)?;
 ```
 
+### Grouping, unions and many-to-many
+
+```rust
+use stormbreaker::Aggregate;
+
+// Teams with at least 5 players scoring over 100 in total.
+let strong: Vec<(i64, Option<i64>)> = Player::query()
+    .group_by(Player::TEAM_ID)
+    .having(Aggregate::count().ge(5))
+    .having(Aggregate::sum(Player::SCORE).gt(100))
+    .sum(&db, Player::SCORE)?;
+
+// Each side keeps its own filter, order and limit.
+let picks: Vec<Player> = Player::query()
+    .filter(Player::SCORE.gt(90))
+    .union(Player::query().order_by(Player::NAME.asc()).limit(3))
+    .all(&db)?;
+
+// Through a join table: three queries, however many rows.
+let posts: Vec<(Post, Vec<Tag>)> = Post::query()
+    .with_many_through(PostTag::POST_ID, PostTag::TAG_ID, Tag::ID)
+    .all(&db)?;
+```
+
+To check every `sql!` statement while it compiles, enable `check-sqlite` or
+`check-postgres` and point `STORMBREAKER_CHECK_URL` at a migrated dev
+database (`sqlite:dev.db` or `postgres://...`). Statements are prepared,
+never run.
+
 ### Migrations
 
 ```rust
@@ -203,6 +234,8 @@ with foreign keys checked before the commit.
 |---|---|---|
 | `sqlite` | yes | `driver::sqlite::SqliteDb` (bundled SQLite, no system library) |
 | `postgres` | no | `driver::postgres::PgDb` |
+| `check-sqlite` | no | `sql!` prepared against the SQLite file `STORMBREAKER_CHECK_URL` names, at compile time |
+| `check-postgres` | no | `sql!` prepared against the PostgreSQL database `STORMBREAKER_CHECK_URL` names, at compile time |
 
 ## Development
 

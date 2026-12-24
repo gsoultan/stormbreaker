@@ -23,6 +23,8 @@
 //! }
 //! ```
 
+mod check;
+
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
 use quote::{format_ident, quote};
@@ -33,6 +35,11 @@ use syn::{parse_macro_input, spanned::Spanned, Data, DeriveInput, Error, Fields,
 /// takes one argument and every argument fills a `{}`, and a `{}` inside a
 /// quoted SQL string is refused (it would be bound, not spliced, which is
 /// never what a quoted placeholder means). `{{` and `}}` are literal braces.
+///
+/// With the `check-sqlite` or `check-postgres` feature and
+/// `STORMBREAKER_CHECK_URL` set (`sqlite:dev.db`, relative to the crate, or
+/// `postgres://...`), each statement is also prepared, never run, on that
+/// database, so a wrong table or column name fails the build.
 #[proc_macro]
 pub fn sql(input: TokenStream) -> TokenStream {
     expand_sql(input.into())
@@ -121,6 +128,7 @@ fn expand_sql(input: TokenStream2) -> syn::Result<TokenStream2> {
             ),
         ));
     }
+    check::check(&parts).map_err(|e| Error::new(text.span(), e))?;
     Ok(quote! {
         ::stormbreaker::raw::Raw::new(
             &[#(#parts),*],
