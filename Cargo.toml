@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["stormbreaker", "stormbreaker-macros"]
+members = ["stormbreaker", "stormbreaker-macros", "stormbreaker-cli"]
 
 [workspace.package]
 version = "0.1.0"

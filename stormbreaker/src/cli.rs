@@ -1,0 +1,674 @@
+//! The `stormbreaker` command: `import`, `ddl`, `diff`, `verify` and
+//! `migrate`, as storm's command is.
+//!
+//! storm's command is built per module, with the module's models compiled
+//! in. Rust has no reflection either, so the commands that need your models
+//! run from a small binary in your own project:
+//!
+//! ```ignore
+//! // src/bin/stormbreaker.rs
+//! fn main() -> std::process::ExitCode {
+//!     stormbreaker::cli::main(&[User::TABLE, Order::TABLE])
+//! }
+//! ```
+//!
+//! ```text
+//! cargo run --bin stormbreaker -- ddl --dialect postgres
+//! cargo run --bin stormbreaker -- diff --url postgres://... --out migrations --name add_status
+//! cargo run --bin stormbreaker -- verify --url postgres://...
+//! cargo run --bin stormbreaker -- migrate --url postgres://...
+//! ```
+//!
+//! `import` needs no models: the `stormbreaker-cli` crate installs a
+//! `stormbreaker` binary that reads a database and writes model source.
+//!
+//! Each command is also a function here, for a build script or a test.
+
+use std::fmt::Write as _;
+use std::process::ExitCode;
+
+use crate::dialect::Dialect;
+use crate::error::{Error, Result};
+use crate::migrate::{self, AutoOptions, Plan};
+use crate::schema::{normalize_default, normalize_predicate, ColumnType, Elem, Table, TableDef};
+
+/// The CREATE statements for `models` on an empty database.
+pub fn ddl<D: Dialect>(models: &[&'static TableDef]) -> String {
+    let want: Vec<Table> = models.iter().map(|t| t.to_table()).collect();
+    migrate::diff::<D>(&want, &[], false).sql()
+}
+
+// ---------------------------------------------------------------------
+// import: tables to model source.
+
+const KEYWORDS: &[&str] = &[
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false", "fn",
+    "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self",
+    "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while", "abstract", "become",
+    "box", "do", "final", "macro", "override", "priv", "try", "typeof", "unsized", "virtual", "yield", "gen",
+];
+
+/// A field name for a column, and whether it differs from the column's.
+fn field_name(column: &str) -> (String, bool) {
+    let mut s: String = column
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if s.is_empty() || s.starts_with(|c: char| c.is_ascii_digit()) {
+        s.insert(0, '_');
+    }
+    if KEYWORDS.contains(&s.as_str()) {
+        s.push('_');
+    }
+    let renamed = s != column;
+    (s, renamed)
+}
+
+/// `order_items` → `OrderItems`.
+fn struct_name(table: &str) -> String {
+    let mut out = String::new();
+    let mut up = true;
+    for c in table.chars() {
+        if c.is_ascii_alphanumeric() {
+            if up {
+                out.push(c.to_ascii_uppercase());
+            } else {
+                out.push(c);
+            }
+            up = false;
+        } else {
+            up = true;
+        }
+    }
+    if out.is_empty() || out.starts_with(|c: char| c.is_ascii_digit()) {
+        out.insert(0, 'T');
+    }
+    out
+}
+
+fn elem_type(e: Elem) -> &'static str {
+    match e {
+        Elem::Bool => "bool",
+        Elem::SmallInt => "i16",
+        Elem::Int => "i32",
+        Elem::BigInt => "i64",
+        Elem::Real => "f32",
+        Elem::Double => "f64",
+        Elem::Text => "String",
+        Elem::Uuid => "uuid::Uuid",
+    }
+}
+
+fn rust_type(ty: ColumnType) -> String {
+    match ty {
+        ColumnType::Bool => "bool".into(),
+        ColumnType::SmallInt => "i16".into(),
+        ColumnType::Int => "i32".into(),
+        ColumnType::BigInt => "i64".into(),
+        ColumnType::Real => "f32".into(),
+        ColumnType::Double => "f64".into(),
+        ColumnType::Text | ColumnType::Varchar(_) => "String".into(),
+        ColumnType::Bytes => "Vec<u8>".into(),
+        ColumnType::Uuid => "uuid::Uuid".into(),
+        ColumnType::Timestamp => "chrono::DateTime<chrono::Utc>".into(),
+        ColumnType::DateTime => "chrono::NaiveDateTime".into(),
+        ColumnType::Date => "chrono::NaiveDate".into(),
+        ColumnType::Json => "serde_json::Value".into(),
+        ColumnType::Decimal => "rust_decimal::Decimal".into(),
+        ColumnType::Array(e) => format!("Vec<{}>", elem_type(e)),
+    }
+}
+
+fn lit(s: &str) -> String {
+    format!("{s:?}")
+}
+
+fn list(items: &[String]) -> String {
+    items.iter().map(|s| lit(s)).collect::<Vec<_>>().join(", ")
+}
+
+/// Model source for tables read from a database, one `#[derive(Model)]`
+/// struct each, and what could not be carried over. A table imported and
+/// migrated again diffs clean against the original wherever nothing was
+/// reported.
+pub fn import(tables: &[Table]) -> (String, Vec<String>) {
+    let mut out = String::from(
+        "// Generated by `stormbreaker import`. Review it: names, the soft-delete column,\n\
+         // and anything listed as not carried over.\n\nuse stormbreaker::Model;\n",
+    );
+    let mut lost = Vec::new();
+    for t in tables {
+        let _ = writeln!(out);
+        import_table(t, &mut out, &mut lost);
+    }
+    (out, lost)
+}
+
+fn import_table(t: &Table, out: &mut String, lost: &mut Vec<String>) {
+    // A soft-delete table, as stormbreaker writes one: a nullable timestamp
+    // `deleted_at`, and every unique index scoped to the rows it leaves NULL.
+    let is_live =
+        |p: &Option<String>| p.as_deref().map(normalize_predicate) == Some(normalize_predicate("deleted_at IS NULL"));
+    let soft = t.columns.iter().any(|c| {
+        c.name == "deleted_at" && c.nullable && matches!(c.ty, Some(ColumnType::Timestamp | ColumnType::DateTime))
+    }) && t.indexes.iter().filter(|i| i.unique).all(|i| is_live(&i.predicate));
+
+    let mut struct_attrs: Vec<String> = Vec::new();
+    // Per column: unique, index, fulltext.
+    let mut flags: std::collections::HashMap<&str, Vec<String>> = std::collections::HashMap::new();
+    let pks: Vec<&str> = t
+        .columns
+        .iter()
+        .filter(|c| c.primary_key)
+        .map(|c| c.name.as_str())
+        .collect();
+    for i in &t.indexes {
+        let one = (i.columns.len() == 1).then(|| i.columns[0].as_str());
+        let predicate_ok = match &i.predicate {
+            None => !(soft && i.unique),
+            Some(_) => soft && i.unique && is_live(&i.predicate),
+        };
+        if !predicate_ok {
+            lost.push(format!(
+                "{}: index {} has a predicate ({}) a model cannot state",
+                t.name,
+                i.name,
+                i.predicate.as_deref().unwrap_or("none")
+            ));
+            continue;
+        }
+        if i.full_text {
+            match one {
+                Some(c) if i.name == format!("{}_{c}_fts", t.name) => {
+                    flags.entry(c).or_default().push("fulltext".into());
+                }
+                _ => lost.push(format!(
+                    "{}: full-text index {} is not one a model declares",
+                    t.name, i.name
+                )),
+            }
+            continue;
+        }
+        match one {
+            Some(c) if i.unique && i.name == format!("{}_{c}_key", t.name) => {
+                flags.entry(c).or_default().push("unique".into());
+            }
+            Some(c) if !i.unique && i.name == format!("{}_{c}_idx", t.name) => {
+                flags.entry(c).or_default().push("index".into());
+            }
+            _ => struct_attrs.push(format!(
+                "index(name = {}, columns({}){})",
+                lit(&i.name),
+                list(&i.columns),
+                if i.unique { ", unique" } else { "" }
+            )),
+        }
+    }
+    if pks.len() > 1 {
+        lost.push(format!(
+            "{}: a composite primary key ({}) is declared as a unique index; a model has one key field",
+            t.name,
+            pks.join(", ")
+        ));
+        struct_attrs.push(format!(
+            "index(name = {}, columns({}), unique)",
+            lit(&format!("{}_pkey", t.name)),
+            list(&pks.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        ));
+    }
+    let mut refs: std::collections::HashMap<&str, String> = std::collections::HashMap::new();
+    for f in &t.foreign_keys {
+        let one = (f.columns.len() == 1).then(|| f.columns[0].as_str());
+        let auto_name = one.map(|c| format!("{}_{c}_fkey", t.name));
+        match one {
+            Some(c) if f.name.is_none() || f.name == auto_name => {
+                let mut s = format!(
+                    "references = {}",
+                    lit(&format!("{}({})", f.ref_table, f.ref_columns[0]))
+                );
+                if f.on_delete != "NO ACTION" {
+                    let _ = write!(s, ", on_delete = {}", lit(&f.on_delete.to_ascii_lowercase()));
+                }
+                refs.insert(c, s);
+            }
+            _ => {
+                let mut s = String::from("foreign_key(");
+                if let Some(n) = &f.name {
+                    let _ = write!(s, "name = {}, ", lit(n));
+                }
+                let _ = write!(
+                    s,
+                    "columns({}), references = {}, ref_columns({})",
+                    list(&f.columns),
+                    lit(&f.ref_table),
+                    list(&f.ref_columns)
+                );
+                if f.on_delete != "NO ACTION" {
+                    let _ = write!(s, ", on_delete = {}", lit(&f.on_delete.to_ascii_lowercase()));
+                }
+                s.push(')');
+                struct_attrs.push(s);
+            }
+        }
+    }
+    for c in &t.checks {
+        struct_attrs.push(format!("check(name = {}, expr = {})", lit(&c.name), lit(&c.expr)));
+    }
+
+    let _ = writeln!(out, "#[derive(Model, Debug, Clone, PartialEq)]");
+    let _ = writeln!(out, "#[storm(table = {})]", lit(&t.name));
+    for a in &struct_attrs {
+        let _ = writeln!(out, "#[storm({a})]");
+    }
+    let _ = writeln!(out, "pub struct {} {{", struct_name(&t.name));
+    for c in &t.columns {
+        let Some(ty) = c.ty else {
+            lost.push(format!(
+                "{}.{}: type {} has no stormbreaker mapping; the column is left out",
+                t.name, c.name, c.type_name
+            ));
+            let _ = writeln!(out, "    // {}: {} has no stormbreaker mapping", c.name, c.type_name);
+            continue;
+        };
+        let (fname, renamed) = field_name(&c.name);
+        let mut attrs: Vec<String> = Vec::new();
+        if renamed {
+            attrs.push(format!("column = {}", lit(&c.name)));
+        }
+        if c.primary_key && pks.len() == 1 {
+            attrs.push("primary_key".into());
+            if c.auto_increment {
+                attrs.push("auto_increment".into());
+            }
+        }
+        if let Some(f) = flags.get(c.name.as_str()) {
+            attrs.extend(f.iter().cloned());
+        }
+        if let ColumnType::Varchar(n) = ty {
+            attrs.push(format!("max_len = {n}"));
+        }
+        if let Some(d) = &c.default {
+            if !c.auto_increment {
+                // A string literal without the cast or parentheses the
+                // server added (`'x'::text`, `('x')`), so the model stays
+                // portable; any other expression as the server wrote it.
+                let n = normalize_default(d);
+                let d = if n.starts_with('\'') { n } else { d.trim().to_string() };
+                attrs.push(format!("default = {}", lit(&d)));
+            }
+        }
+        if let Some(r) = refs.get(c.name.as_str()) {
+            attrs.push(r.clone());
+        }
+        let is_soft = soft && c.name == "deleted_at";
+        if is_soft {
+            attrs.push("soft_delete".into());
+        }
+        if !attrs.is_empty() {
+            let _ = writeln!(out, "    #[storm({})]", attrs.join(", "));
+        }
+        let rt = rust_type(ty);
+        let rt = if c.nullable && !(c.primary_key && pks.len() == 1) {
+            format!("Option<{rt}>")
+        } else {
+            rt
+        };
+        let _ = writeln!(out, "    pub {fname}: {rt},");
+    }
+    let _ = writeln!(out, "}}");
+}
+
+// ---------------------------------------------------------------------
+// The command line.
+
+/// A database the command connects to, by its URL's scheme.
+enum Live {
+    #[cfg(feature = "sqlite")]
+    Sqlite(crate::driver::sqlite::SqliteDb),
+    #[cfg(feature = "postgres")]
+    Pg(crate::driver::postgres::PgDb),
+    #[cfg(feature = "mysql")]
+    My(crate::driver::mysql::MySqlDb),
+}
+
+#[allow(dead_code)]
+fn off(what: &str, feature: &str) -> Error {
+    Error::Unsupported(format!(
+        "{what} needs stormbreaker's `{feature}` feature, which this binary was built without"
+    ))
+}
+
+fn connect(url: &str) -> Result<Live> {
+    if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+        #[cfg(feature = "postgres")]
+        return Ok(Live::Pg(crate::driver::postgres::PgDb::connect(url)?));
+        #[cfg(not(feature = "postgres"))]
+        return Err(off("a PostgreSQL URL", "postgres"));
+    }
+    if url.starts_with("mysql://") || url.starts_with("mariadb://") {
+        #[cfg(feature = "mysql")]
+        return Ok(Live::My(crate::driver::mysql::MySqlDb::connect(&url.replacen(
+            "mariadb://",
+            "mysql://",
+            1,
+        ))?));
+        #[cfg(not(feature = "mysql"))]
+        return Err(off("a MySQL URL", "mysql"));
+    }
+    let path = url
+        .strip_prefix("sqlite://")
+        .or_else(|| url.strip_prefix("sqlite:"))
+        .unwrap_or(url);
+    #[cfg(feature = "sqlite")]
+    return Ok(Live::Sqlite(crate::driver::sqlite::SqliteDb::connect(path)?));
+    #[cfg(not(feature = "sqlite"))]
+    {
+        let _ = path;
+        Err(off("a SQLite path", "sqlite"))
+    }
+}
+
+/// Runs `$body` with `$db` bound to whichever driver `$live` holds.
+macro_rules! with_db {
+    ($live:expr, |$db:ident| $body:expr) => {
+        match $live {
+            #[cfg(feature = "sqlite")]
+            Live::Sqlite($db) => $body,
+            #[cfg(feature = "postgres")]
+            Live::Pg($db) => $body,
+            #[cfg(feature = "mysql")]
+            Live::My($db) => $body,
+        }
+    };
+}
+
+const USAGE: &str = "\
+usage: stormbreaker <command> [options]
+
+  import  --url URL [--out FILE]          model source for a database's tables
+  ddl     [--dialect postgres|mysql|sqlite] the CREATE statements for the models
+  diff    --url URL [--out DIR --name NAME] what migrate would run, as SQL
+  verify  --url URL                       exit 1 if the database differs from the models
+  migrate --url URL [--allow-destructive] bring the database to the models
+
+diff, verify and migrate take --declared-only to leave alone the tables no
+model declares, in a database other code shares.
+
+URL: postgres://..., mysql://..., or a SQLite path (sqlite:app.db).
+ddl, diff, verify and migrate read the models compiled into this binary.
+";
+
+struct Args {
+    cmd: String,
+    url: Option<String>,
+    out: Option<String>,
+    name: Option<String>,
+    dialect: String,
+    allow_destructive: bool,
+    declared_only: bool,
+}
+
+fn parse(argv: &[String]) -> std::result::Result<Args, String> {
+    let mut it = argv.iter();
+    let cmd = it.next().cloned().ok_or_else(|| "no command".to_string())?;
+    let mut a = Args {
+        cmd,
+        url: None,
+        out: None,
+        name: None,
+        dialect: "postgres".into(),
+        allow_destructive: false,
+        declared_only: false,
+    };
+    while let Some(flag) = it.next() {
+        let (key, inline) = match flag.split_once('=') {
+            Some((k, v)) => (k, Some(v.to_string())),
+            None => (flag.as_str(), None),
+        };
+        let mut value = || {
+            inline
+                .clone()
+                .or_else(|| it.next().cloned())
+                .ok_or(format!("{key} needs a value"))
+        };
+        match key {
+            "--url" => a.url = Some(value()?),
+            "--out" => a.out = Some(value()?),
+            "--name" => a.name = Some(value()?),
+            "--dialect" => a.dialect = value()?,
+            "--allow-destructive" => a.allow_destructive = true,
+            "--declared-only" => a.declared_only = true,
+            other => return Err(format!("unknown option {other}")),
+        }
+    }
+    Ok(a)
+}
+
+/// Runs the command line with `models` compiled in, and returns the exit
+/// code: 0 done, 1 `verify` found a difference, 2 an error.
+pub fn main(models: &[&'static TableDef]) -> ExitCode {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    let mut stdout = std::io::stdout();
+    match run(models, &argv, &mut stdout) {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// [`main`], with the arguments (no program name) and the output given.
+pub fn run(models: &[&'static TableDef], argv: &[String], out: &mut dyn std::io::Write) -> Result<u8> {
+    let io = |e: std::io::Error| Error::Driver(Box::new(e));
+    let args = match parse(argv) {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = write!(out, "{USAGE}");
+            return Err(Error::Unsupported(e));
+        }
+    };
+    let need_models = || {
+        if models.is_empty() {
+            Err(Error::Unsupported(format!(
+                "`{}` reads the models compiled into the binary, and this one has none: add a \
+                 src/bin/stormbreaker.rs to your project that calls stormbreaker::cli::main(&[User::TABLE, ...])",
+                args.cmd
+            )))
+        } else {
+            Ok(())
+        }
+    };
+    let opts = || {
+        let mut o = AutoOptions::default();
+        if args.allow_destructive {
+            o = o.allow_destructive();
+        }
+        if args.declared_only {
+            o = o.declared_only();
+        }
+        o
+    };
+    let url = || {
+        args.url
+            .clone()
+            .ok_or_else(|| Error::Unsupported(format!("`{}` needs --url", args.cmd)))
+    };
+    match args.cmd.as_str() {
+        "help" | "--help" | "-h" => {
+            write!(out, "{USAGE}").map_err(io)?;
+            Ok(0)
+        }
+        "ddl" => {
+            need_models()?;
+            let sql = match args.dialect.as_str() {
+                "postgres" | "postgresql" | "pg" => ddl::<crate::dialect::Postgres>(models),
+                "mysql" | "mariadb" => ddl::<crate::dialect::MySql>(models),
+                "sqlite" | "sqlite3" => ddl::<crate::dialect::Sqlite>(models),
+                d => {
+                    return Err(Error::Unsupported(format!(
+                        "unknown dialect {d}: postgres, mysql or sqlite"
+                    )))
+                }
+            };
+            write!(out, "{sql}").map_err(io)?;
+            Ok(0)
+        }
+        "import" => {
+            let live = connect(&url()?)?;
+            let tables = with_db!(&live, |db| read_tables(db)?);
+            let (src, lost) = import(&tables);
+            for l in &lost {
+                eprintln!("stormbreaker import: not carried over: {l}");
+            }
+            match &args.out {
+                Some(path) => std::fs::write(path, src).map_err(io)?,
+                None => write!(out, "{src}").map_err(io)?,
+            }
+            Ok(0)
+        }
+        "diff" => {
+            need_models()?;
+            let live = connect(&url()?)?;
+            let plan = with_db!(&live, |db| migrate::plan(db, models, &opts())?);
+            if plan.is_empty() {
+                writeln!(out, "-- the database matches the models").map_err(io)?;
+                return Ok(0);
+            }
+            match (&args.out, &args.name) {
+                (Some(dir), Some(name)) => {
+                    let file = format!("{dir}/{}_{name}.sql", chrono::Utc::now().format("%Y%m%d%H%M%S"));
+                    std::fs::create_dir_all(dir).map_err(io)?;
+                    std::fs::write(&file, plan.sql()).map_err(io)?;
+                    writeln!(out, "{file}").map_err(io)?;
+                }
+                (Some(_), None) => return Err(Error::Unsupported("diff --out needs --name too".into())),
+                _ => write!(out, "{}", plan.sql()).map_err(io)?,
+            }
+            Ok(0)
+        }
+        "verify" => {
+            need_models()?;
+            let live = connect(&url()?)?;
+            let plan = with_db!(&live, |db| migrate::plan(db, models, &opts())?);
+            report(&plan, out).map_err(io)
+        }
+        "migrate" => {
+            need_models()?;
+            let live = connect(&url()?)?;
+            let plan = with_db!(&live, |db| migrate::auto(db, models, opts())?);
+            write!(out, "{}", plan.sql()).map_err(io)?;
+            Ok(0)
+        }
+        other => {
+            write!(out, "{USAGE}").map_err(io)?;
+            Err(Error::Unsupported(format!("unknown command {other}")))
+        }
+    }
+}
+
+fn read_tables<E>(db: &E) -> Result<Vec<Table>>
+where
+    E: crate::Executor,
+    E::Dialect: migrate::Introspect,
+{
+    let mut tables = <E::Dialect as migrate::Introspect>::tables(db)?;
+    tables.sort_by(|a, b| a.name.cmp(&b.name));
+    for t in &mut tables {
+        for c in &mut t.columns {
+            if c.ty.is_none() {
+                c.ty = guess_type::<E::Dialect>(&c.type_name, c.auto_increment);
+            }
+        }
+    }
+    Ok(tables)
+}
+
+/// The column type whose name, as this dialect writes it, is `name`: the
+/// first that fits, so MySQL's `datetime(6)` reads as a UTC timestamp and
+/// a JSON column as JSON, not an array.
+fn guess_type<D: Dialect>(name: &str, auto_increment: bool) -> Option<ColumnType> {
+    let lower = name.to_ascii_lowercase();
+    if let Some(n) = lower
+        .strip_prefix("varchar(")
+        .and_then(|r| r.strip_suffix(')'))
+        .and_then(|n| n.parse().ok())
+    {
+        return Some(ColumnType::Varchar(n));
+    }
+    let elems = [
+        Elem::Bool,
+        Elem::SmallInt,
+        Elem::Int,
+        Elem::BigInt,
+        Elem::Real,
+        Elem::Double,
+        Elem::Text,
+        Elem::Uuid,
+    ];
+    let scalars = [
+        ColumnType::Bool,
+        ColumnType::SmallInt,
+        ColumnType::Int,
+        ColumnType::BigInt,
+        ColumnType::Real,
+        ColumnType::Double,
+        ColumnType::Text,
+        ColumnType::Bytes,
+        ColumnType::Uuid,
+        ColumnType::Timestamp,
+        ColumnType::DateTime,
+        ColumnType::Date,
+        ColumnType::Json,
+        ColumnType::Decimal,
+    ];
+    let found = scalars
+        .into_iter()
+        .chain(elems.into_iter().map(ColumnType::Array))
+        .find(|ty| D::normalize_type(&D::type_name(*ty, false), None) == name)?;
+    // A generated key is spelled INTEGER on SQLite whatever its width; a
+    // model holds one in an i64.
+    Some(if auto_increment && found == ColumnType::Int {
+        ColumnType::BigInt
+    } else {
+        found
+    })
+}
+
+fn report(plan: &Plan, out: &mut dyn std::io::Write) -> std::io::Result<u8> {
+    if plan.is_empty() {
+        writeln!(out, "ok: the database matches the models")?;
+        return Ok(0);
+    }
+    writeln!(out, "the database differs from the models; migrate would run:")?;
+    write!(out, "{}", plan.sql())?;
+    Ok(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        assert_eq!(struct_name("order_items"), "OrderItems");
+        assert_eq!(struct_name("2fa"), "T2fa");
+        assert_eq!(field_name("type"), ("type_".to_string(), true));
+        assert_eq!(field_name("Email Address"), ("email_address".to_string(), true));
+        assert_eq!(field_name("email"), ("email".to_string(), false));
+    }
+
+    #[test]
+    fn arguments() {
+        let a = parse(&["diff".into(), "--url=x".into(), "--out".into(), "m".into()]).unwrap();
+        assert_eq!((a.url.as_deref(), a.out.as_deref()), (Some("x"), Some("m")));
+        assert!(parse(&["diff".into(), "--url".into()]).is_err());
+        assert!(parse(&["diff".into(), "--nope".into()]).is_err());
+    }
+}

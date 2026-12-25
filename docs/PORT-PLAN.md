@@ -178,9 +178,15 @@ Checked against storm `main` at `ad7b640`. storm's `runtime/shard` and `docs/API
 - [x] MongoDB and Cassandra take unsharded models only (compile error otherwise): they spread data across nodes themselves.
 - [ ] storm's `shard.Unit` (a unit of work refused across shards) has no counterpart, since stormbreaker has no unit of work; a `BoundTx` is one shard by construction. Two sharded models in one relation are not yet checked for sharing a shard key.
 
+### Phase 6b — the command line
+
+- [x] `stormbreaker::cli`: `import`, `ddl`, `diff` (to stdout, or a timestamped file with `--out` and `--name`), `verify` (exit 1 on drift) and `migrate`, with `--declared-only` and `--allow-destructive`. Each is also a function (`cli::import`, `cli::ddl`, `cli::run`).
+- [x] storm's command is generated per module with its models compiled in; here a two-line `src/bin/stormbreaker.rs` calling `cli::main(&[..])` does the same. The `stormbreaker-cli` crate installs a model-free `stormbreaker` for `import`, and says what to do for the rest.
+- [x] `import` maps each column back through the dialect's own type names, keeps index, foreign key and check names, recognises stormbreaker's soft-delete shape, and reports what it cannot carry over (unmapped types, predicates, composite keys). An imported SQLite schema compiles and migrates to a schema `verify` finds identical (`tests/cli.rs`, against a golden file); PostgreSQL and MySQL checked by hand.
+- [ ] storm's `explain`, `lint`, `watch`, `portable` and `verify -stale`. On MySQL an array column imports as JSON, since both are stored as `json`.
+
 ### Phase 6 — still to come
 
-- CLI: `stormbreaker import` (database → model source), `diff`, `verify`, `ddl`.
 - Benchmarks against sqlx, diesel and sea-orm, measured the way storm's `bench/` measures against pgx, sqlc and ent.
 
 ## What is not ported, and why

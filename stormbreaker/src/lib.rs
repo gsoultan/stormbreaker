@@ -44,6 +44,8 @@ extern crate self as stormbreaker;
 
 pub mod aio;
 pub mod cache;
+#[cfg(any(feature = "sqlite", feature = "postgres", feature = "mysql"))]
+pub mod cli;
 #[cfg(feature = "cassandra")]
 pub mod cql;
 pub mod dialect;

@@ -1,0 +1,16 @@
+[package]
+name = "stormbreaker-cli"
+description = "The stormbreaker command: import a database's tables as model source"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "stormbreaker"
+path = "src/main.rs"
+
+[dependencies]
+stormbreaker = { path = "../stormbreaker", version = "0.1.0", features = ["sqlite", "postgres", "mysql"] }

@@ -322,6 +322,32 @@ place keys exactly as storm does, so a tenant lands on the same shard from
 Go and Rust. There is no fan-out and no cross-shard transaction:
 `Set::each` hands you each shard, and combining is yours.
 
+### The `stormbreaker` command
+
+`import` reads a database and writes `#[derive(Model)]` source, reporting
+anything a model cannot state:
+
+```text
+cargo install --path stormbreaker-cli
+stormbreaker import --url postgres://app@localhost/shop --out src/models.rs
+```
+
+`ddl`, `diff`, `verify` and `migrate` need your models, so, as with storm's
+generated command, they run from a binary in your project:
+
+```rust
+// src/bin/stormbreaker.rs
+fn main() -> std::process::ExitCode {
+    stormbreaker::cli::main(&[User::TABLE, Order::TABLE])
+}
+```
+
+```text
+cargo run --bin stormbreaker -- ddl --dialect mysql
+cargo run --bin stormbreaker -- diff --url $DATABASE_URL --out migrations --name add_status
+cargo run --bin stormbreaker -- verify --url $DATABASE_URL   # exit 1 on drift, for CI
+```
+
 ### Cassandra and ScyllaDB
 
 `cql::CqlDb` runs the same models and typed queries against Cassandra 3+
