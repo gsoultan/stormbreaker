@@ -253,6 +253,25 @@ stay blocking. Lifecycle hooks run under the async API with an executor
 that refuses statements: a hook that only changes the row works as before,
 and one that queries fails the call.
 
+### Query cache
+
+`qcache::Cache` wraps an executor and answers marked reads from Redis (or
+any `Store`), as storm's `qcache` does. Only reads through a `Read` view are
+cached, keyed by scope, SQL and arguments; writes name the tags they
+invalidate:
+
+```rust
+use stormbreaker::qcache::{Cache, Options, RedisStore};
+
+let db = Cache::new(pool, RedisStore::connect("redis://localhost:6379/0")?, Options::default());
+let read = db.read(Duration::from_secs(60)).tags(["products"]).scope(tenant_id);
+let list = Product::query().filter(Product::ACTIVE.eq(true)).all(&read)?;
+p.insert(&db)?;
+db.invalidate(["products"])?; // after the commit
+```
+
+A store that fails costs a cache miss, never an error.
+
 ### Migrations
 
 ```rust
@@ -280,6 +299,7 @@ with foreign keys checked before the commit.
 | `sqlite` | yes | `driver::sqlite::SqliteDb` (bundled SQLite, no system library) |
 | `postgres` | no | `driver::postgres::PgDb` |
 | `mysql` | no | `driver::mysql::MySqlDb` (MySQL 8.0.23+ and MariaDB 10.5+) |
+| `redis` | no | `qcache::RedisStore`: Redis or Valkey as the query cache's store |
 | `kinetio` | no | The async drivers: `AsyncPgDb` with `postgres`, `AsyncMySqlDb` with `mysql` (Linux, macOS, Windows) |
 | `check-sqlite` | no | `sql!` prepared against the SQLite file `STORMBREAKER_CHECK_URL` names, at compile time |
 | `check-postgres` | no | `sql!` prepared against the PostgreSQL database `STORMBREAKER_CHECK_URL` names, at compile time |

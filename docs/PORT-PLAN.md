@@ -132,11 +132,19 @@ Still blocking: migrations, joins, grouping, unions, eager loading and `copy_fro
 - SQL Server (dbio-mssql), Oracle (experimental), CockroachDB (PostgreSQL client, with its refusals), ClickHouse (emulated keys and counts).
 - Functions, views and triggers as part of the model; partitions; range types.
 
-### Phase 5 — beyond SQL, and the tooling
+### Phase 5a — the query cache, with Redis as its store
 
-- MongoDB back end (official `mongodb` crate).
-- Redis: the read-through query cache (`qcache`) as an `Executor` decorator, with Redis as its store (`redis` crate).
-- Cassandra/ScyllaDB (scylla crate).
+Checked against storm `main` at `ad7b640`.
+
+- [x] `qcache::Cache`, storm's read-through cache, as an `Executor` decorator. Go marks a read through its context; here a read goes through a `Read` view (`cache.read(ttl).tags([..]).scope(tenant)`) that is itself an executor, so nothing else changes. Reads through the cache itself, writes, `copy_from` and transactions pass straight through.
+- [x] storm's rules kept: a read with no scope is not cached unless `Options::unscoped`; invalidation writes each tag a fresh generation (no deletes, no race); a failing or slow store costs a miss and an `on_error` call, never an error; an oversized result is returned and not stored; TTLs are capped at `max_ttl`, which an invalidation outlives.
+- [x] Keys are a SHA-256 over the scope, the SQL, every argument (type-tagged: `I32(1)` and `I64(1)` differ) and each tag's generation. Entries replay every value exactly, NULL types included; a damaged entry is a miss.
+- [x] `RedisStore` on dbio-redis (feature `redis`), with a 250 ms I/O timeout unless the URL sets one; `MemoryStore` for tests and single processes.
+
+### Phase 5 — still to come
+
+- MongoDB back end (dbio-mongo).
+- Cassandra/ScyllaDB (dbio-cassandra).
 - Sharding with the shard key in the type.
 - CLI: `stormbreaker import` (database → model source), `diff`, `verify`, `ddl`.
 - Benchmarks against sqlx, diesel and sea-orm, measured the way storm's `bench/` measures against pgx, sqlc and ent.

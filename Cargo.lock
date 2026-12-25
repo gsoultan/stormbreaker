@@ -212,7 +212,7 @@ dependencies = [
  "rsa",
  "sha1 0.10.7",
  "sha1 0.11.0",
- "sha2",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -223,7 +223,15 @@ dependencies = [
  "dbio-core",
  "hmac",
  "md-5",
- "sha2",
+ "sha2 0.11.3",
+]
+
+[[package]]
+name = "dbio-redis"
+version = "0.1.0"
+source = "git+https://github.com/gsoultan/dbio?rev=a42ba36d249525ac139b1229adb43029d52a7a73#a42ba36d249525ac139b1229adb43029d52a7a73"
+dependencies = [
+ "dbio-core",
 ]
 
 [[package]]
@@ -343,8 +351,19 @@ checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
 dependencies = [
  "cfg-if",
  "libc",
- "r-efi",
+ "r-efi 5.3.0",
  "wasip2",
+]
+
+[[package]]
+name = "getrandom"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
+dependencies = [
+ "cfg-if",
+ "libc",
+ "r-efi 7.2.0",
 ]
 
 [[package]]
@@ -638,6 +657,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 
 [[package]]
+name = "r-efi"
+version = "7.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
+
+[[package]]
 name = "rand"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -828,6 +853,17 @@ dependencies = [
 
 [[package]]
 name = "sha2"
+version = "0.10.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a7507d819769d01a365ab707794a4084392c824f54a7a6a7862f8c3d0892b283"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "digest 0.10.7",
+]
+
+[[package]]
+name = "sha2"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
@@ -899,10 +935,12 @@ dependencies = [
  "dbio-core",
  "dbio-mysql",
  "dbio-postgres",
+ "dbio-redis",
  "kinetio",
  "rusqlite",
  "rust_decimal",
  "serde_json",
+ "sha2 0.10.9",
  "stormbreaker-macros",
  "uuid",
 ]
@@ -1014,6 +1052,7 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
+ "getrandom 0.4.4",
  "js-sys",
  "wasm-bindgen",
 ]
