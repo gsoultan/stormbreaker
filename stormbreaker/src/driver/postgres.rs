@@ -67,6 +67,11 @@ impl crate::Executor for PgDb {
         query(&mut conn, sql, args)
     }
 
+    fn query_each(&self, sql: &str, args: &[Value], f: &mut crate::RowFn<'_>) -> Result<()> {
+        let mut conn = self.pool.get().map_err(pool_err)?;
+        query_each(&mut conn, sql, args, f)
+    }
+
     fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {
         let mut conn = self.pool.get().map_err(pool_err)?;
         execute(&mut conn, sql, args)
@@ -125,6 +130,12 @@ impl crate::Executor for PgTx {
         let mut g = self.lock();
         let conn = g.as_mut().ok_or_else(ended)?;
         query(conn, sql, args)
+    }
+
+    fn query_each(&self, sql: &str, args: &[Value], f: &mut crate::RowFn<'_>) -> Result<()> {
+        let mut g = self.lock();
+        let conn = g.as_mut().ok_or_else(ended)?;
+        query_each(conn, sql, args, f)
     }
 
     fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {
@@ -372,15 +383,17 @@ fn decode(found: String) -> Error {
 }
 
 fn read_row(row: &dbio_postgres::Row<'_>) -> Result<Row> {
-    let cols = row.columns();
-    let mut out = Vec::with_capacity(cols.len());
-    for (i, col) in cols.iter().enumerate() {
-        if row.raw(i).is_none() {
-            out.push(Value::Null(ColumnType::Text));
-            continue;
-        }
-        let ty = col.type_oid();
-        let v = match ty {
+    (0..row.columns().len()).map(|i| read_col(row, i)).collect()
+}
+
+/// Column `i` of `row`, decoded.
+fn read_col(row: &dbio_postgres::Row<'_>, i: usize) -> Result<Value> {
+    if row.raw(i).is_none() {
+        return Ok(Value::Null(ColumnType::Text));
+    }
+    let ty = row.columns()[i].type_oid();
+    Ok({
+        match ty {
             oid::BOOL => Value::Bool(row.get(i).map_err(map_err)?),
             oid::INT2 => Value::I16(row.get(i).map_err(map_err)?),
             oid::INT4 => Value::I32(row.get(i).map_err(map_err)?),
@@ -436,10 +449,20 @@ fn read_row(row: &dbio_postgres::Row<'_>) -> Result<Row> {
             }
             // Text and everything else PostgreSQL can print.
             _ => Value::Text(row.get(i).map_err(map_err)?),
-        };
-        out.push(v);
+        }
+    })
+}
+
+/// [`query`], handing each row to `f` as it arrives instead of collecting.
+fn query_each(conn: &mut Conn, sql: &str, args: &[Value], f: &mut crate::RowFn<'_>) -> Result<()> {
+    let params: Vec<Arg<'_>> = args.iter().map(Arg).collect();
+    let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|a| a as &(dyn ToSql + Sync)).collect();
+    let mut rows = conn.query(sql, &refs).map_err(map_err)?;
+    while let Some(row) = rows.next().map_err(map_err)? {
+        let n = row.columns().len();
+        f(&mut (0..n).map(|i| read_col(&row, i)))?;
     }
-    Ok(out)
+    Ok(())
 }
 
 #[cfg(feature = "kinetio")]

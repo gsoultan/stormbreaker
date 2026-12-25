@@ -25,6 +25,13 @@ pub trait Model: Sized + Send + Sync + 'static {
     /// Decodes a row selected with every column, in declaration order.
     fn from_row(row: Row) -> Result<Self>;
 
+    /// Builds the model from a row's values as an executor streams them,
+    /// without a [`Row`] in between. The derive implements it; the default
+    /// collects the row and calls [`from_row`](Self::from_row).
+    fn from_values(values: &mut dyn Iterator<Item = Result<Value>>) -> Result<Self> {
+        Self::from_row(values.collect::<Result<Row>>()?)
+    }
+
     /// Every column's value, in declaration order.
     fn to_values(&self) -> Vec<Value>;
 
@@ -119,6 +126,19 @@ pub trait Hooks: Model {
     fn after_find<E: Executor + ?Sized>(&mut self, _db: &E) -> Result<()> {
         Ok(())
     }
+}
+
+/// Reads the next streamed column for a generated `from_values`.
+#[doc(hidden)]
+pub fn take_next<T: SqlType>(it: &mut dyn Iterator<Item = Result<Value>>, column: &'static str) -> Result<T> {
+    let v = it.next().ok_or_else(|| {
+        Error::Decode(DecodeError {
+            column: Some(column),
+            expected: "a value",
+            found: "end of row".into(),
+        })
+    })??;
+    T::from_value(v).map_err(|e| Error::Decode(e.in_column(column)))
 }
 
 /// Reads the next column for a generated `from_row`.
@@ -747,8 +767,13 @@ impl<M: Model> Crud for M {
         key: K,
     ) -> Result<Option<Self>> {
         let sql = find_sql::<M, E::Dialect>()?;
-        let rows = db.query(&sql, &[key.to_value()])?;
-        let mut found = rows.into_iter().next().map(M::from_row).transpose()?;
+        let mut found = None;
+        db.query_each(&sql, &[key.to_value()], &mut |vals| {
+            if found.is_none() {
+                found = Some(M::from_values(vals)?);
+            }
+            Ok(())
+        })?;
         if let Some(m) = &mut found {
             m.__after_find(db)?;
         }

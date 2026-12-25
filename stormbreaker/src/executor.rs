@@ -2,9 +2,11 @@
 //!
 //! storm's `Executor` is four methods with a budget of five (its ADR-0005), so
 //! driver churn cannot reach the rest of the tree and a test can count round
-//! trips by decorating it. This is the same port: two statement methods and
-//! a bulk load, with a transaction contract beside it rather than inside it
-//! (storm's ADR-0011).
+//! trips by decorating it. This is the same port, at five: `query`, its
+//! streaming form `query_each`, `execute`, a bulk load and `insert_keys`,
+//! with a transaction contract beside it rather than inside it (storm's
+//! ADR-0011). Only `query` and `execute` are required; a decorator that
+//! implements just those still sees every statement.
 //!
 //! The port blocks, as storm's does in Go and as dbio's blocking connections
 //! do. Call it from a thread, or from an async task through your runtime's
@@ -22,6 +24,19 @@ pub trait Executor: Send + Sync {
 
     /// Runs a statement that returns rows.
     fn query(&self, sql: &str, args: &[Value]) -> Result<Vec<Row>>;
+
+    /// Runs a statement that returns rows and hands each row's values to
+    /// `f` in column order, without collecting the row first: the path
+    /// `Query::all` takes, so a scan allocates nothing per row beyond what
+    /// the values themselves hold. The default goes through
+    /// [`query`](Self::query), so a decorator that only implements `query`
+    /// still sees every statement.
+    fn query_each(&self, sql: &str, args: &[Value], f: &mut RowFn<'_>) -> Result<()> {
+        for row in self.query(sql, args)? {
+            f(&mut row.into_iter().map(Ok))?;
+        }
+        Ok(())
+    }
 
     /// Runs a statement and returns the number of rows it affected.
     fn execute(&self, sql: &str, args: &[Value]) -> Result<u64>;
@@ -47,6 +62,10 @@ pub trait Executor: Send + Sync {
             .collect())
     }
 }
+
+/// What [`Executor::query_each`] calls once per row: the row's values, in
+/// column order, each one read from the wire as it is taken.
+pub type RowFn<'a> = dyn FnMut(&mut dyn Iterator<Item = Result<Value>>) -> Result<()> + 'a;
 
 /// The most bind parameters one statement may carry on any engine
 /// stormbreaker targets (SQLite's default is 32766, PostgreSQL's 65535).
@@ -116,6 +135,10 @@ impl<E: Executor + ?Sized> Executor for &E {
 
     fn query(&self, sql: &str, args: &[Value]) -> Result<Vec<Row>> {
         (**self).query(sql, args)
+    }
+
+    fn query_each(&self, sql: &str, args: &[Value], f: &mut RowFn<'_>) -> Result<()> {
+        (**self).query_each(sql, args, f)
     }
 
     fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {

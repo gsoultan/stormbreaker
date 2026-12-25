@@ -65,7 +65,7 @@ pub mod shard;
 pub mod value;
 
 pub use error::{ConstraintError, ConstraintKind, DecodeError, Error, Result};
-pub use executor::{Database, Executor, Transaction};
+pub use executor::{Database, Executor, RowFn, Transaction};
 pub use model::{Crud, Hooks, Model, OnConflict, Tracked};
 pub use query::{
     Aggregate, AnyCol, Assign, Col, Columns, Grouped, Having, Join, JoinKey, LeftJoin, LockWait, Order, Pred, Select,

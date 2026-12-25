@@ -167,6 +167,11 @@ impl crate::Executor for SqliteDb {
         query(lent.conn.as_ref().ok_or_else(ended)?, sql, args)
     }
 
+    fn query_each(&self, sql: &str, args: &[Value], f: &mut crate::RowFn<'_>) -> Result<()> {
+        let lent = self.lend()?;
+        query_each(lent.conn.as_ref().ok_or_else(ended)?, sql, args, f)
+    }
+
     fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {
         let lent = self.lend()?;
         execute(lent.conn.as_ref().ok_or_else(ended)?, sql, args)
@@ -224,6 +229,11 @@ impl crate::Executor for SqliteTx {
         query(g.as_ref().ok_or_else(ended)?, sql, args)
     }
 
+    fn query_each(&self, sql: &str, args: &[Value], f: &mut crate::RowFn<'_>) -> Result<()> {
+        let g = self.lock();
+        query_each(g.as_ref().ok_or_else(ended)?, sql, args, f)
+    }
+
     fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {
         let g = self.lock();
         execute(g.as_ref().ok_or_else(ended)?, sql, args)
@@ -254,28 +264,37 @@ fn ended() -> Error {
 }
 
 fn query(c: &Connection, sql: &str, args: &[Value]) -> Result<Vec<Row>> {
+    let mut out = Vec::new();
+    query_each(c, sql, args, &mut |vals| {
+        out.push(vals.collect::<Result<Row>>()?);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// [`query`], handing each row to `f` as it is stepped instead of collecting.
+fn query_each(c: &Connection, sql: &str, args: &[Value], f: &mut crate::RowFn<'_>) -> Result<()> {
     let mut st = c.prepare_cached(sql).map_err(map_err)?;
     let n = st.column_count();
     let mut rows = st
         .query(rusqlite::params_from_iter(args.iter().map(Arg)))
         .map_err(map_err)?;
-    let mut out = Vec::new();
     while let Some(r) = rows.next().map_err(map_err)? {
-        let mut row = Vec::with_capacity(n);
-        for i in 0..n {
-            // The value's storage class, read from the value itself:
-            // SQLite's declared types are only affinities.
-            row.push(match r.get_ref(i).map_err(map_err)? {
-                ValueRef::Null => Value::Null(crate::schema::ColumnType::Text),
-                ValueRef::Integer(n) => Value::I64(n),
-                ValueRef::Real(f) => Value::F64(f),
-                ValueRef::Text(t) => Value::Text(String::from_utf8_lossy(t).into_owned()),
-                ValueRef::Blob(b) => Value::Bytes(b.to_vec()),
-            });
-        }
-        out.push(row);
+        f(&mut (0..n).map(|i| read_col(r, i)))?;
     }
-    Ok(out)
+    Ok(())
+}
+
+/// Column `i` of `r`, typed by the value's storage class, read from the
+/// value itself: SQLite's declared types are only affinities.
+fn read_col(r: &rusqlite::Row<'_>, i: usize) -> Result<Value> {
+    Ok(match r.get_ref(i).map_err(map_err)? {
+        ValueRef::Null => Value::Null(crate::schema::ColumnType::Text),
+        ValueRef::Integer(n) => Value::I64(n),
+        ValueRef::Real(f) => Value::F64(f),
+        ValueRef::Text(t) => Value::Text(String::from_utf8_lossy(t).into_owned()),
+        ValueRef::Blob(b) => Value::Bytes(b.to_vec()),
+    })
 }
 
 fn execute(c: &Connection, sql: &str, args: &[Value]) -> Result<u64> {
