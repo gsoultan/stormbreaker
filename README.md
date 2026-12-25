@@ -295,6 +295,30 @@ documents only. Timestamps are kept to the millisecond. CHECK constraints,
 full-text search, `not`, joins, grouping and eager loading are refused or
 not lowered yet. Transactions need a replica set.
 
+### Cassandra and ScyllaDB
+
+`cql::CqlDb` runs the same models and typed queries against Cassandra 3+
+and ScyllaDB through dbio-cassandra, as storm's `cqldrv` does: CQL answers
+what it can (a read by key, equality filtered at the server), and the rest
+of the filter, the order, the paging and the counts are applied in the
+driver with SQL's semantics.
+
+```rust
+use stormbreaker::cql::CqlDb;
+
+let db = CqlDb::connect("cassandra://localhost:9042/shop")?; // the keyspace must exist
+db.migrate(&[User::TABLE])?;
+db.insert(&mut user)?; // IF NOT EXISTS: a duplicate key is an error
+let n = db.update(&User::query().filter(User::AGE.lt(18)), vec![User::MINOR.set(true)])?;
+```
+
+Inserts are `IF NOT EXISTS`; updates and deletes read their rows, then
+write each with a lightweight transaction conditioned on what was read.
+NOT NULL, `max_len` and unique keys come from the model and are checked by
+the driver (a unique lookup and its write are not locked together). Each row
+is atomic; there are no transactions. The key must come from the model.
+Timestamps are kept to the millisecond.
+
 ### Migrations
 
 ```rust
@@ -322,6 +346,7 @@ with foreign keys checked before the commit.
 | `sqlite` | yes | `driver::sqlite::SqliteDb` (bundled SQLite, no system library) |
 | `postgres` | no | `driver::postgres::PgDb` |
 | `mysql` | no | `driver::mysql::MySqlDb` (MySQL 8.0.23+ and MariaDB 10.5+) |
+| `cassandra` | no | `cql::CqlDb`: Cassandra 3+ and ScyllaDB as a back end |
 | `mongo` | no | `mongo::MongoDb`: MongoDB 4.2+ as a back end |
 | `redis` | no | `qcache::RedisStore`: Redis or Valkey as the query cache's store |
 | `kinetio` | no | The async drivers: `AsyncPgDb` with `postgres`, `AsyncMySqlDb` with `mysql` (Linux, macOS, Windows) |

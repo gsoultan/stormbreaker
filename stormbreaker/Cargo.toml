@@ -17,6 +17,8 @@ sqlite = ["dep:rusqlite"]
 postgres = ["dep:dbio-postgres", "dep:dbio-core"]
 # MySQL 8 and MariaDB through dbio-mysql.
 mysql = ["dep:dbio-mysql", "dep:dbio-core"]
+# Cassandra 3+ and ScyllaDB as a back end, through dbio-cassandra.
+cassandra = ["dep:dbio-cassandra"]
 # MongoDB 4.2+ as a back end, through dbio-mongo.
 mongo = ["dep:dbio-mongo"]
 # Redis (and Valkey) as the query cache's store, through dbio-redis.
@@ -34,6 +36,7 @@ check-postgres = ["stormbreaker-macros/check-postgres"]
 stormbreaker-macros = { path = "../stormbreaker-macros", version = "0.1.0" }
 dbio-postgres = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", default-features = false, optional = true }
 dbio-mysql = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", default-features = false, features = ["rsa"], optional = true }
+dbio-cassandra = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", default-features = false, optional = true }
 dbio-mongo = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", default-features = false, optional = true }
 dbio-redis = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", default-features = false, optional = true }
 dbio-core = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", optional = true }

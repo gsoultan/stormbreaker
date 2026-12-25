@@ -193,6 +193,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbio-cassandra"
+version = "0.1.0"
+source = "git+https://github.com/gsoultan/dbio?rev=a42ba36d249525ac139b1229adb43029d52a7a73#a42ba36d249525ac139b1229adb43029d52a7a73"
+dependencies = [
+ "dbio-core",
+]
+
+[[package]]
 name = "dbio-core"
 version = "0.1.0"
 source = "git+https://github.com/gsoultan/dbio?rev=a42ba36d249525ac139b1229adb43029d52a7a73#a42ba36d249525ac139b1229adb43029d52a7a73"
@@ -944,6 +952,7 @@ name = "stormbreaker"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "dbio-cassandra",
  "dbio-core",
  "dbio-mongo",
  "dbio-mysql",

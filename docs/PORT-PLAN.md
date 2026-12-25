@@ -154,9 +154,21 @@ Checked against storm `main` at `ad7b640`. storm's `DIALECTS.md` ("MongoDB is a 
 - [x] Errors: duplicate keys → `Constraint(Unique)` with the index name; validation failures → `Constraint(Check)`. Generated keys, composite keys, CHECK constraints and full-text indexes are refused with `Unsupported`.
 - [ ] Joins (`$lookup`), grouping (`$group`), eager loading, upserts and the async API.
 
+### Phase 5c — Cassandra and ScyllaDB
+
+Checked against storm `main` at `ad7b640`. storm's `DIALECTS.md` ("Cassandra and ScyllaDB run native CQL") and `runtime/caduceusdrv/cqldrv` are the reference.
+
+- [x] `cql::CqlDb` (feature `cassandra`) on dbio-cassandra's pool, with the same typed queries and row CRUD as `mongo::MongoDb`.
+- [x] Reads: a filter that pins the key with `eq` or `is_in` reads those partitions alone; any other read is a scan with plain-column equality pushed to the server (`ALLOW FILTERING`), the rest of the filter evaluated in the driver with SQL's three-valued logic (`not` included), then ordered (NULLs last ascending, as on PostgreSQL) and paged.
+- [x] Insert is `IF NOT EXISTS`. Update and delete read, then write each row with a lightweight transaction conditioned on every column it held; a row changed in between is read again and written if it still matches. An update never creates a missing row.
+- [x] NOT NULL, `max_len` and unique keys (partial over live rows on soft-delete tables) are kept by the driver; the lookup and the write are not locked together, as in storm.
+- [x] Native types (boolean, smallint, int, bigint, float, double, text, blob, uuid, timestamp, date, decimal, `list<..>`); JSON as text. storm stores timestamps as text; native timestamps are used here, ordered in the driver.
+- [x] `migrate` creates tables and adds missing columns; a column of the wrong type is refused. Unlike storm there is no `_storm_schema` table: the rules come from the compiled model.
+- [x] Tested against ScyllaDB 6.2 and Cassandra 5.0, both in CI.
+- [ ] Joins, grouping, unions, eager loading, recursive reads, versioned updates and the async API, which storm has.
+
 ### Phase 5 — still to come
 
-- Cassandra/ScyllaDB (dbio-cassandra).
 - Sharding with the shard key in the type.
 - CLI: `stormbreaker import` (database → model source), `diff`, `verify`, `ddl`.
 - Benchmarks against sqlx, diesel and sea-orm, measured the way storm's `bench/` measures against pgx, sqlc and ent.

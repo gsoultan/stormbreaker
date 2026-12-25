@@ -482,7 +482,7 @@ pub struct Assign<M> {
 }
 
 impl<M> Assign<M> {
-    #[cfg_attr(not(feature = "mongo"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "mongo", feature = "cassandra")), allow(dead_code))]
     pub(crate) fn parts(&self) -> (usize, &Value) {
         (self.col, &self.value)
     }
@@ -883,27 +883,27 @@ impl<M: Model> Select<M> {
 
     // What another back end (MongoDB) lowers the query from.
 
-    #[cfg_attr(not(feature = "mongo"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "mongo", feature = "cassandra")), allow(dead_code))]
     pub(crate) fn filter_expr(&self) -> Option<&Expr> {
         self.filter.as_ref()
     }
 
-    #[cfg_attr(not(feature = "mongo"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "mongo", feature = "cassandra")), allow(dead_code))]
     pub(crate) fn order_terms(&self) -> &[(usize, bool)] {
         &self.order
     }
 
-    #[cfg_attr(not(feature = "mongo"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "mongo", feature = "cassandra")), allow(dead_code))]
     pub(crate) fn page(&self) -> (Option<u64>, Option<u64>) {
         (self.limit, self.offset)
     }
 
-    #[cfg_attr(not(feature = "mongo"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "mongo", feature = "cassandra")), allow(dead_code))]
     pub(crate) fn deleted_mode(&self) -> Deleted {
         self.deleted
     }
 
-    #[cfg_attr(not(feature = "mongo"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "mongo", feature = "cassandra")), allow(dead_code))]
     pub(crate) fn is_locking(&self) -> bool {
         self.lock.is_some()
     }

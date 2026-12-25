@@ -44,6 +44,8 @@ extern crate self as stormbreaker;
 
 pub mod aio;
 pub mod cache;
+#[cfg(feature = "cassandra")]
+pub mod cql;
 pub mod dialect;
 pub mod driver;
 pub mod error;
