@@ -749,11 +749,12 @@ impl<M: Model> Select<M> {
                 D::quote(&mut s, t.name);
                 s.push_str(" SET ");
                 D::quote(&mut s, marker);
-                s.push_str(if kind == Kind::SoftDelete {
-                    " = CURRENT_TIMESTAMP"
+                if kind == Kind::SoftDelete {
+                    s.push_str(" = ");
+                    s.push_str(D::now());
                 } else {
-                    " = NULL"
-                });
+                    s.push_str(" = NULL");
+                }
             }
             Kind::Update => {
                 s.push_str("UPDATE ");
@@ -1989,7 +1990,8 @@ impl<M: Model> Union<M> {
     /// How many combined rows there are.
     pub fn count<E: Executor + ?Sized>(&self, db: &E) -> Result<i64> {
         let (sql, args) = self.build::<E::Dialect>()?;
-        let wrapped = format!("SELECT COUNT(*) FROM ({sql}) AS \"uc\"");
+        let mut wrapped = format!("SELECT COUNT(*) FROM ({sql}) AS ");
+        <E::Dialect as Dialect>::quote(&mut wrapped, "uc");
         let v = db
             .query(&wrapped, &args)?
             .into_iter()

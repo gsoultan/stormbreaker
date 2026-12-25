@@ -32,6 +32,19 @@ pub trait Executor: Send + Sync {
     fn copy_from(&self, table: &str, columns: &[&str], rows: &[Vec<Value>]) -> Result<u64> {
         copy_by_insert::<Self>(self, table, columns, rows)
     }
+
+    /// Runs an INSERT of `rows` rows and returns the keys the table
+    /// generated for the rows it wrote, in row order. Where the dialect has
+    /// `RETURNING` the statement carries it and this is a query; MySQL
+    /// reads the connection's last insert id instead.
+    fn insert_keys(&self, sql: &str, args: &[Value], rows: usize) -> Result<Vec<Value>> {
+        let _ = rows;
+        Ok(self
+            .query(sql, args)?
+            .into_iter()
+            .filter_map(|r| r.into_iter().next())
+            .collect())
+    }
 }
 
 /// The most bind parameters one statement may carry on any engine
@@ -110,5 +123,9 @@ impl<E: Executor + ?Sized> Executor for &E {
 
     fn copy_from(&self, table: &str, columns: &[&str], rows: &[Vec<Value>]) -> Result<u64> {
         (**self).copy_from(table, columns, rows)
+    }
+
+    fn insert_keys(&self, sql: &str, args: &[Value], rows: usize) -> Result<Vec<Value>> {
+        (**self).insert_keys(sql, args, rows)
     }
 }

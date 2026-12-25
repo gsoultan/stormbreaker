@@ -21,6 +21,9 @@ pub trait Dialect: Send + Sync + 'static {
     const ROW_LOCKS: bool = true;
     /// Whether an index can have a WHERE clause.
     const PARTIAL_INDEXES: bool = true;
+    /// Whether an index can cover an unbounded text column. Where it
+    /// cannot, an indexed `String` with no `max_len` is `varchar(255)`.
+    const INDEXES_TEXT: bool = true;
 
     /// Appends `ident`, quoted.
     fn quote(buf: &mut String, ident: &str);
@@ -30,6 +33,16 @@ pub trait Dialect: Send + Sync + 'static {
 
     /// What OFFSET needs before it when there is no LIMIT.
     fn no_limit(_buf: &mut String) {}
+
+    /// The current time, as soft delete stamps it.
+    fn now() -> &'static str {
+        "CURRENT_TIMESTAMP"
+    }
+
+    /// After an upsert's conflict clause, whatever makes the row's
+    /// generated key readable when the row was updated rather than
+    /// inserted. Only MySQL needs this.
+    fn upsert_key(_buf: &mut String, _key: &str) {}
 
     /// The column's type as this engine names it in DDL and as introspection
     /// normalises what the catalogue reports, so the two compare as strings.
@@ -61,6 +74,12 @@ pub trait Dialect: Send + Sync + 'static {
     /// The statement that serialises concurrent migrators inside the
     /// migration's transaction, if the engine has one.
     fn migration_lock() -> Option<&'static str> {
+        None
+    }
+
+    /// Releases [`migration_lock`](Self::migration_lock) where ending the
+    /// transaction does not.
+    fn migration_unlock() -> Option<&'static str> {
         None
     }
 
@@ -470,6 +489,12 @@ impl Dialect for Postgres {
     }
 }
 
+/// The generated column that stands in for a MySQL unique index's
+/// predicate.
+pub(crate) fn mysql_live_column(index: &str) -> String {
+    format!("{index}_live")
+}
+
 /// MySQL 8 and MariaDB.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MySql;
@@ -477,9 +502,10 @@ pub struct MySql;
 impl Dialect for MySql {
     const NAME: &'static str = "mysql";
     const RETURNING: bool = false;
-    // MySQL has no partial index. A soft-delete table's unique index there
-    // covers deleted rows too; phase 4 replaces it with a generated column.
+    // MySQL has no partial index; a unique one is emulated with a
+    // generated column (see `index_statements`).
     const PARTIAL_INDEXES: bool = false;
+    const INDEXES_TEXT: bool = false;
 
     fn drop_foreign_key(table: &str, name: &str) -> String {
         let mut s = String::from("ALTER TABLE ");
@@ -522,6 +548,22 @@ impl Dialect for MySql {
         buf.push_str(" LIMIT 18446744073709551615");
     }
 
+    // UTC whatever the session's time zone, as the driver reads and writes
+    // timestamps in UTC.
+    fn now() -> &'static str {
+        "UTC_TIMESTAMP(6)"
+    }
+
+    // LAST_INSERT_ID(expr) sets the value the connection reports, so an
+    // update reports the existing row's key as an insert would.
+    fn upsert_key(buf: &mut String, key: &str) {
+        buf.push_str(", ");
+        Self::quote(buf, key);
+        buf.push_str(" = LAST_INSERT_ID(");
+        Self::quote(buf, key);
+        buf.push(')');
+    }
+
     fn type_name(ty: ColumnType, _auto: bool) -> String {
         match ty {
             ColumnType::Bool => "tinyint(1)".into(),
@@ -534,7 +576,9 @@ impl Dialect for MySql {
             ColumnType::Varchar(n) => format!("varchar({n})"),
             ColumnType::Bytes => "longblob".into(),
             ColumnType::Uuid => "char(36)".into(),
-            ColumnType::Timestamp => "timestamp(6)".into(),
+            // DATETIME, not TIMESTAMP: TIMESTAMP shifts values by the
+            // session's time zone and ends in 2038. The driver writes UTC.
+            ColumnType::Timestamp => "datetime(6)".into(),
             ColumnType::DateTime => "datetime(6)".into(),
             ColumnType::Date => "date".into(),
             ColumnType::Json => "json".into(),
@@ -543,7 +587,30 @@ impl Dialect for MySql {
     }
 
     fn normalize_type(raw: &str, _max_len: Option<i64>) -> String {
-        raw.to_ascii_lowercase()
+        let t = raw.trim().to_ascii_lowercase();
+        // MariaDB and MySQL 5.7 report integer display widths, `int(11)`,
+        // which change nothing but the width the client pads to; only
+        // `tinyint(1)` (the boolean) is kept.
+        for base in ["bigint", "mediumint", "smallint", "int", "tinyint"] {
+            if let Some(rest) = t.strip_prefix(base).and_then(|r| r.strip_prefix('(')) {
+                if let Some((width, tail)) = rest.split_once(')') {
+                    if width.chars().all(|c| c.is_ascii_digit()) && !(base == "tinyint" && width == "1") {
+                        return format!("{base}{tail}");
+                    }
+                }
+            }
+        }
+        t
+    }
+
+    fn migration_lock() -> Option<&'static str> {
+        // A named lock held by the connection, waited on for up to a
+        // minute; released before the migration commits or rolls back.
+        Some("SELECT GET_LOCK('stormbreaker_migrate', 60)")
+    }
+
+    fn migration_unlock() -> Option<&'static str> {
+        Some("SELECT RELEASE_LOCK('stormbreaker_migrate')")
     }
 
     fn column_ddl(c: &Column, ty: &str) -> String {
@@ -583,10 +650,52 @@ impl Dialect for MySql {
         s
     }
 
+    // No partial index: a unique index over live rows only becomes a
+    // unique index over its columns plus a generated column that is 1 where
+    // the predicate holds and NULL elsewhere, and unique indexes let NULLs
+    // repeat.
+    fn index_statements(table: &str, i: &Index) -> Vec<String> {
+        if i.full_text {
+            return Self::create_full_text(table, i);
+        }
+        let Some(p) = i.predicate.as_deref().filter(|_| i.unique) else {
+            return vec![Self::create_index(table, i)];
+        };
+        let live = mysql_live_column(&i.name);
+        let mut add = String::from("ALTER TABLE ");
+        Self::quote(&mut add, table);
+        add.push_str(" ADD COLUMN ");
+        Self::quote(&mut add, &live);
+        add.push_str(" tinyint AS (IF(");
+        add.push_str(p);
+        add.push_str(", 1, NULL)) VIRTUAL");
+        let mut whole = i.clone();
+        whole.predicate = None;
+        whole.columns.push(live);
+        vec![add, Self::create_index(table, &whole)]
+    }
+
+    fn drop_index_statements(table: &str, i: &Index) -> Vec<String> {
+        if i.full_text {
+            return Self::drop_full_text(table, &i.name);
+        }
+        let mut out = vec![Self::drop_index(table, &i.name)];
+        if i.unique && i.predicate.is_some() {
+            let mut s = String::from("ALTER TABLE ");
+            Self::quote(&mut s, table);
+            s.push_str(" DROP COLUMN ");
+            Self::quote(&mut s, &mysql_live_column(&i.name));
+            out.push(s);
+        }
+        out
+    }
+
     fn drop_check(table: &str, name: &str) -> String {
         let mut s = String::from("ALTER TABLE ");
         Self::quote(&mut s, table);
-        s.push_str(" DROP CHECK ");
+        // DROP CONSTRAINT, which MySQL 8.0.19+ and MariaDB both accept;
+        // MariaDB has no DROP CHECK.
+        s.push_str(" DROP CONSTRAINT ");
         Self::quote(&mut s, name);
         s
     }
@@ -616,7 +725,18 @@ impl Dialect for MySql {
         Self::quote(buf, column);
         buf.push_str(") AGAINST (");
         Self::placeholder(buf, n);
-        buf.push_str(" IN NATURAL LANGUAGE MODE)");
+        buf.push_str(" IN BOOLEAN MODE)");
+    }
+
+    // Every word required, each as a quoted phrase so that boolean-mode
+    // operators in the text are searched for rather than parsed.
+    fn full_text_query(text: &str) -> String {
+        text.split_whitespace()
+            .map(|w| w.replace('"', ""))
+            .filter(|w| !w.is_empty())
+            .map(|w| format!("+\"{w}\""))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }
 

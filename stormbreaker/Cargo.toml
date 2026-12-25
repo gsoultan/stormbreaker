@@ -15,6 +15,8 @@ default = ["sqlite"]
 sqlite = ["dep:rusqlite"]
 # PostgreSQL through dbio-postgres, the Rust port of caduceus.
 postgres = ["dep:dbio-postgres", "dep:dbio-core"]
+# MySQL 8 and MariaDB through dbio-mysql.
+mysql = ["dep:dbio-mysql", "dep:dbio-core"]
 # `sql!` checked at compile time against the dev database that
 # STORMBREAKER_CHECK_URL names: `sqlite:path/to/dev.db` or `postgres://...`.
 check-sqlite = ["stormbreaker-macros/check-sqlite"]
@@ -23,6 +25,7 @@ check-postgres = ["stormbreaker-macros/check-postgres"]
 [dependencies]
 stormbreaker-macros = { path = "../stormbreaker-macros", version = "0.1.0" }
 dbio-postgres = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", default-features = false, optional = true }
+dbio-mysql = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", default-features = false, features = ["rsa"], optional = true }
 dbio-core = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", optional = true }
 rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 uuid = "1"

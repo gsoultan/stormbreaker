@@ -4,11 +4,13 @@
 //! written from the wire protocol up, and to SQLite through a separate
 //! driver. stormbreaker does the same with caduceus's Rust port,
 //! [dbio](https://github.com/gsoultan/dbio): PostgreSQL runs on
-//! `dbio-postgres`, and SQLite, which dbio does not cover, on rusqlite's
+//! `dbio-postgres`, MySQL and MariaDB on `dbio-mysql`, and SQLite, which dbio does not cover, on rusqlite's
 //! bundled libsqlite3. Each adapter turns its driver into an
 //! [`Executor`](crate::Executor), and nothing outside this module imports a
 //! driver.
 
+#[cfg(feature = "mysql")]
+pub mod mysql;
 #[cfg(feature = "postgres")]
 pub mod postgres;
 #[cfg(feature = "sqlite")]

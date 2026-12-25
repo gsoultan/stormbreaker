@@ -155,6 +155,19 @@ impl<E: Executor> Executor for Hooked<E> {
         )
     }
 
+    fn insert_keys(&self, sql: &str, args: &[Value], rows: usize) -> Result<Vec<Value>> {
+        around(
+            &*self.hooks,
+            Statement {
+                kind: Kind::Query,
+                sql,
+                args,
+            },
+            |keys: &Vec<Value>| keys.len() as u64,
+            || self.inner.insert_keys(sql, args, rows),
+        )
+    }
+
     fn copy_from(&self, table: &str, columns: &[&str], rows: &[Vec<Value>]) -> Result<u64> {
         let mut sql = String::from("COPY ");
         <E::Dialect as crate::dialect::Dialect>::quote(&mut sql, table);

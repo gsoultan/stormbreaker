@@ -289,9 +289,10 @@ pub fn normalize_default(d: &str) -> String {
     }
     let d = d.split("::").next().unwrap_or(d).trim().to_ascii_lowercase();
     match d.as_str() {
-        "now()" | "current_timestamp" => "current_timestamp".into(),
-        "true" => "true".into(),
-        "false" => "false".into(),
+        "now()" | "current_timestamp" | "current_timestamp()" => "current_timestamp".into(),
+        // MySQL stores a boolean default as the integer.
+        "true" | "1" => "true".into(),
+        "false" | "0" => "false".into(),
         _ => d,
     }
 }

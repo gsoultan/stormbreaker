@@ -93,11 +93,28 @@ Checked against storm `main` at `ad7b640` (still no storm commits since phase 2)
 - Result-column checking for `sql!` (the tuple type against the prepared statement's columns), and a `sql!` statement as a join source.
 - Pipelined batches.
 
-### Phase 4 — more engines
+### Phase 4a — MySQL and MariaDB at run time
 
-- MySQL/MariaDB at run time (dbio-mysql), with `auto` and introspection.
-- An async front end on dbio's kinetio runtime, behind a feature.
+Checked against storm `main` at `ad7b640` (still no storm commits since phase 2).
+
+- [x] `driver::mysql::MySqlDb` and `MySqlTx` on dbio-mysql (blocking, pooled; `mysql` feature). Constraint errors (duplicate key, foreign key, NOT NULL, CHECK) map to `Error::Constraint` with the constraint's name.
+- [x] Generated keys without `RETURNING`: a new `Executor::insert_keys` reads the connection's last insert id. A multi-row insert's keys are one consecutive run spaced by `auto_increment_increment`, which InnoDB guarantees for a VALUES list. An upsert that updates reports the existing row's key through `LAST_INSERT_ID(key)`, as `RETURNING` does elsewhere.
+- [x] Introspection from `information_schema`: columns (display widths dropped, MySQL 8's unquoted and MariaDB's quoted defaults read alike), indexes (the index MySQL adds for a foreign key is the key's, not the model's), foreign keys, CHECK constraints (MariaDB's JSON check is read as the column's type). `migrate::auto` and `plan` work on MySQL.
+- [x] Unique indexes over live rows (soft delete) without partial indexes: a virtual column that is 1 where the predicate holds and NULL elsewhere, added to the unique index; read back as the partial index the model declares.
+- [x] Migrations hold `GET_LOCK` and release it before the transaction ends, so a pooled connection never keeps it. MySQL commits around each DDL statement, so a failure half way leaves the earlier steps applied; the destructive-step guard still refuses a plan before anything runs.
+- [x] UTC throughout: `Timestamp` columns are `DATETIME(6)` (no session time-zone shift, no 2038 limit) and soft delete stamps `UTC_TIMESTAMP(6)`.
+- [x] An indexed `String` with no `max_len` is `varchar(255)` on MySQL, which cannot index `LONGTEXT`.
+- [x] Full-text search in boolean mode with every word required, matching PostgreSQL and SQLite.
+- [x] Every shared suite (phases 2 to 3c and the end-to-end test) runs on MySQL 8.4 and MariaDB 11.4 in CI.
+
+### Phase 4b and 4c — still to come
+
 - Array columns.
+- An async front end on dbio's kinetio runtime, behind a feature.
+- `sql!` build-time checks against MySQL.
+
+### Later — more engines
+
 - SQL Server (dbio-mssql), Oracle (experimental), CockroachDB (PostgreSQL client, with its refusals), ClickHouse (emulated keys and counts).
 - Functions, views and triggers as part of the model; partitions; range types.
 

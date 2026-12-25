@@ -200,6 +200,9 @@ fn insert_head<D: Dialect>(t: &TableDef, rows: usize) -> String {
 }
 
 fn returning<D: Dialect>(s: &mut String, t: &TableDef) {
+    if !D::RETURNING {
+        return;
+    }
     if let Some(c) = t.columns.iter().find(|c| c.auto_increment) {
         s.push_str(" RETURNING ");
         D::quote(s, c.name);
@@ -331,15 +334,8 @@ fn insert_args<M: Model>(m: &M) -> Vec<Value> {
         .collect()
 }
 
-fn needs_returning<M: Model, D: Dialect>() -> Result<bool> {
-    let auto = M::TABLE.columns.iter().any(|c| c.auto_increment);
-    if auto && !D::RETURNING {
-        return Err(Error::Unsupported(format!(
-            "reading back a generated key on {}",
-            D::NAME
-        )));
-    }
-    Ok(auto)
+fn has_generated_key<M: Model>() -> bool {
+    M::TABLE.columns.iter().any(|c| c.auto_increment)
 }
 
 /// What an upsert does when the row's conflict target already exists.
@@ -458,7 +454,8 @@ fn by_key<M: Model, D: Dialect>(head: &str, kname: &str, soft: Option<bool>) -> 
     if let (Some(deleted), Some(c)) = (soft, M::TABLE.soft_delete()) {
         s.push_str(" SET ");
         D::quote(&mut s, c.name);
-        s.push_str(if deleted { " = CURRENT_TIMESTAMP" } else { " = NULL" });
+        s.push_str(" = ");
+        s.push_str(if deleted { D::now() } else { "NULL" });
     }
     s.push_str(" WHERE ");
     D::quote(&mut s, kname);
@@ -474,7 +471,7 @@ fn by_key<M: Model, D: Dialect>(head: &str, kname: &str, soft: Option<bool>) -> 
 
 impl<M: Model> Crud for M {
     fn insert<E: Executor + ?Sized>(&mut self, db: &E) -> Result<()> {
-        let auto = needs_returning::<M, E::Dialect>()?;
+        let auto = has_generated_key::<M>();
         self.__before_create(db)?;
         let sql = cache::sql_for::<M, E::Dialect>(shape(&Stmt::Insert(1)), || {
             let mut s = insert_head::<E::Dialect>(M::TABLE, 1);
@@ -483,8 +480,7 @@ impl<M: Model> Crud for M {
         });
         let args = insert_args(self);
         if auto {
-            let mut rows = db.query(&sql, &args)?;
-            let key = rows.pop().and_then(|r| r.into_iter().next()).ok_or(Error::NotFound)?;
+            let key = db.insert_keys(&sql, &args, 1)?.pop().ok_or(Error::NotFound)?;
             self.set_generated_key(key)?;
         } else {
             db.execute(&sql, &args)?;
@@ -493,7 +489,7 @@ impl<M: Model> Crud for M {
     }
 
     fn insert_many<E: Executor + ?Sized>(rows: &mut [Self], db: &E) -> Result<()> {
-        let auto = needs_returning::<M, E::Dialect>()?;
+        let auto = has_generated_key::<M>();
         for r in rows.iter_mut() {
             r.__before_create(db)?;
         }
@@ -509,7 +505,7 @@ impl<M: Model> Crud for M {
             if auto {
                 // A multi-row VALUES list returns its keys in row order
                 // on both PostgreSQL and SQLite.
-                let keys = db.query(&sql, &args)?;
+                let keys = db.insert_keys(&sql, &args, part.len())?;
                 if keys.len() != part.len() {
                     return Err(Error::Unsupported(format!(
                         "insert returned {} keys for {} rows",
@@ -518,7 +514,7 @@ impl<M: Model> Crud for M {
                     )));
                 }
                 for (r, k) in part.iter_mut().zip(keys) {
-                    r.set_generated_key(k.into_iter().next().ok_or(Error::NotFound)?)?;
+                    r.set_generated_key(k)?;
                 }
             } else {
                 db.execute(&sql, &args)?;
@@ -531,7 +527,7 @@ impl<M: Model> Crud for M {
     }
 
     fn upsert<E: Executor + ?Sized>(&mut self, db: &E, on: OnConflict<Self>) -> Result<bool> {
-        let auto = needs_returning::<M, E::Dialect>()?;
+        let auto = has_generated_key::<M>();
         let predicate = on.index()?;
         self.__before_create(db)?;
         let t = M::TABLE;
@@ -540,13 +536,16 @@ impl<M: Model> Crud for M {
             let target: Vec<&str> = on.target.iter().map(|i| t.columns[*i].name).collect();
             let update: Vec<&str> = on.update.iter().map(|i| t.columns[*i].name).collect();
             <E::Dialect as Dialect>::on_conflict(&mut s, &target, predicate.as_deref(), &update);
+            if let Some(k) = t.columns.iter().find(|c| c.auto_increment) {
+                <E::Dialect as Dialect>::upsert_key(&mut s, k.name);
+            }
             returning::<E::Dialect>(&mut s, t);
             s
         });
         let args = insert_args(self);
         let written = if auto {
             // DO NOTHING on a conflict returns no row.
-            match db.query(&sql, &args)?.pop().and_then(|r| r.into_iter().next()) {
+            match db.insert_keys(&sql, &args, 1)?.pop() {
                 Some(key) => {
                     self.set_generated_key(key)?;
                     true

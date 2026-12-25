@@ -21,9 +21,9 @@ A compile-time ORM for Rust — a port of [storm](https://github.com/gsoultan/st
 
 ## Status
 
-**Phases 1 to 3c of the port.** PostgreSQL (on [dbio](https://github.com/gsoultan/dbio))
-and SQLite (on rusqlite) at run time, with guarded migrations; MySQL SQL and
-DDL rendering. Upsert, bulk insert, soft delete, row locking, foreign keys,
+**Phases 1 to 4a of the port.** PostgreSQL and MySQL/MariaDB (both on
+[dbio](https://github.com/gsoultan/dbio)) and SQLite (on rusqlite) at run
+time, with guarded migrations on all three. Upsert, bulk insert, soft delete, row locking, foreign keys,
 CHECK constraints and defaults, full-text search, dirty tracking, aggregates,
 relations (including many-to-many), two-table joins, projections, grouping
 with `HAVING`, unions, raw SQL with `sql!` (optionally checked against a
@@ -234,6 +234,7 @@ with foreign keys checked before the commit.
 |---|---|---|
 | `sqlite` | yes | `driver::sqlite::SqliteDb` (bundled SQLite, no system library) |
 | `postgres` | no | `driver::postgres::PgDb` |
+| `mysql` | no | `driver::mysql::MySqlDb` (MySQL 8.0.19+ and MariaDB 10.5+) |
 | `check-sqlite` | no | `sql!` prepared against the SQLite file `STORMBREAKER_CHECK_URL` names, at compile time |
 | `check-postgres` | no | `sql!` prepared against the PostgreSQL database `STORMBREAKER_CHECK_URL` names, at compile time |
 

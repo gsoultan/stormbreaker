@@ -11,10 +11,13 @@
 //!   step through, because a half-applied schema is worse than an unapplied
 //!   one;
 //! - it serialises concurrent migrators (a transaction-scoped advisory lock on
-//!   PostgreSQL) and computes the plan *after* taking the lock, so replicas
+//!   PostgreSQL, a named lock on MySQL) and computes the plan *after* taking the lock, so replicas
 //!   that waited re-diff against the winner's work and find nothing to do;
 //! - it applies every step in one transaction, so a failure half way leaves
-//!   the schema where it began;
+//!   the schema where it began, on PostgreSQL and SQLite. MySQL commits
+//!   around every DDL statement, so there a failure half way leaves the
+//!   steps before it applied; the destructive-step guard still refuses the
+//!   whole plan before anything runs;
 //! - on SQLite, which has no `ALTER COLUMN`, a change it cannot alter in place
 //!   becomes one table rebuild, with the guard applied to what the rebuild
 //!   would lose.
@@ -34,6 +37,7 @@ use crate::dialect::Dialect;
 use crate::error::{Error, Result};
 use crate::executor::{Database, Executor, Transaction};
 use crate::schema::TableDef;
+use crate::value::Value;
 
 /// What a step adds, changes or drops.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,22 +223,53 @@ where
     DB::Dialect: Introspect,
 {
     let tx = db.begin()?;
-    if let Some(lock) = <DB::Dialect as Dialect>::migration_lock() {
-        tx.query(lock, &[])?;
+    let locked = match <DB::Dialect as Dialect>::migration_lock() {
+        Some(lock) => {
+            let rows = tx.query(lock, &[])?;
+            // GET_LOCK answers 0 when it timed out and NULL on an error.
+            let got = rows.first().and_then(|r| r.first()).cloned();
+            if matches!(got, Some(Value::I64(0) | Value::Null(_))) {
+                tx.rollback()?;
+                return Err(Error::Unsupported("timed out waiting for the migration lock".into()));
+            }
+            true
+        }
+        None => false,
+    };
+    let result = apply::<DB>(&tx, models, &opts);
+    if locked {
+        if let Some(unlock) = <DB::Dialect as Dialect>::migration_unlock() {
+            // On a pooled connection a named lock outlives the transaction.
+            let _ = tx.query(unlock, &[]);
+        }
     }
-    let plan = plan(&tx, models, &opts)?;
+    match result {
+        Ok(plan) => {
+            tx.commit()?;
+            Ok(plan)
+        }
+        Err(e) => {
+            tx.rollback()?;
+            Err(e)
+        }
+    }
+}
+
+fn apply<DB>(tx: &DB::Tx, models: &[&'static TableDef], opts: &AutoOptions) -> Result<Plan>
+where
+    DB: Database,
+    DB::Dialect: Introspect,
+{
+    let plan = plan(tx, models, opts)?;
     let refused = opts.refused(&plan);
     if !refused.is_empty() {
-        tx.rollback()?;
         return Err(Error::Destructive(DestructiveError { plan, refused }));
     }
     for c in &plan.changes {
         for st in &c.statements {
-            // Any failure drops the transaction, which rolls it back.
             tx.execute(st, &[])?;
         }
     }
-    <DB::Dialect as Introspect>::before_commit(&tx)?;
-    tx.commit()?;
+    <DB::Dialect as Introspect>::before_commit(tx)?;
     Ok(plan)
 }

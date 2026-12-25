@@ -35,8 +35,28 @@ fn parse_type<D: Dialect>(name: &str) -> Option<ColumnType> {
 /// The model's columns with their type names rendered for `D`.
 fn render<D: Dialect>(t: &Table) -> Table {
     let mut t = t.clone();
+    if !D::PARTIAL_INDEXES {
+        // A plain index is created whole there, and reads back that way; a
+        // unique one keeps its predicate, which the dialect emulates.
+        for i in t.indexes.iter_mut().filter(|i| !i.unique) {
+            i.predicate = None;
+        }
+    }
+    let keyed: Vec<String> = t
+        .indexes
+        .iter()
+        .filter(|i| !i.full_text)
+        .flat_map(|i| i.columns.clone())
+        .chain(t.foreign_keys.iter().flat_map(|f| f.columns.clone()))
+        .collect();
     for c in &mut t.columns {
-        if let Some(ty) = c.ty {
+        if let Some(mut ty) = c.ty {
+            // An engine that cannot index unbounded text gets a bounded
+            // string for a key column with no max_len of its own.
+            if !D::INDEXES_TEXT && ty == ColumnType::Text && (c.primary_key || keyed.contains(&c.name)) {
+                ty = ColumnType::Varchar(255);
+                c.ty = Some(ty);
+            }
             c.type_name = D::type_name(ty, c.auto_increment);
         }
     }
