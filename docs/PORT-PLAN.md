@@ -132,11 +132,43 @@ Still blocking: migrations, joins, grouping, unions, eager loading and `copy_fro
 - SQL Server (dbio-mssql), Oracle (experimental), CockroachDB (PostgreSQL client, with its refusals), ClickHouse (emulated keys and counts).
 - Functions, views and triggers as part of the model; partitions; range types.
 
-### Phase 5 — beyond SQL, and the tooling
+### Phase 5a — the query cache, with Redis as its store
 
-- MongoDB back end (official `mongodb` crate).
-- Redis: the read-through query cache (`qcache`) as an `Executor` decorator, with Redis as its store (`redis` crate).
-- Cassandra/ScyllaDB (scylla crate).
+Checked against storm `main` at `ad7b640`.
+
+- [x] `qcache::Cache`, storm's read-through cache, as an `Executor` decorator. Go marks a read through its context; here a read goes through a `Read` view (`cache.read(ttl).tags([..]).scope(tenant)`) that is itself an executor, so nothing else changes. Reads through the cache itself, writes, `copy_from` and transactions pass straight through.
+- [x] storm's rules kept: a read with no scope is not cached unless `Options::unscoped`; invalidation writes each tag a fresh generation (no deletes, no race); a failing or slow store costs a miss and an `on_error` call, never an error; an oversized result is returned and not stored; TTLs are capped at `max_ttl`, which an invalidation outlives.
+- [x] Keys are a SHA-256 over the scope, the SQL, every argument (type-tagged: `I32(1)` and `I64(1)` differ) and each tag's generation. Entries replay every value exactly, NULL types included; a damaged entry is a miss.
+- [x] `RedisStore` on dbio-redis (feature `redis`), with a 250 ms I/O timeout unless the URL sets one; `MemoryStore` for tests and single processes.
+
+### Phase 5b — MongoDB as a back end
+
+Checked against storm `main` at `ad7b640`. storm's `DIALECTS.md` ("MongoDB is a back end, not a dialect") is the reference.
+
+- [x] `mongo::MongoDb` (feature `mongo`) on dbio-mongo's pool: typed queries (`all`, `first`, `count`, `exists`, `project`, `pluck`, `update`, `delete`, `delete_all`, `force_delete`, `restore`) and row CRUD (`insert`, `insert_many` in batches of 1000, `find`, `get`, `update_row`, `update_columns`, `delete_row`, `force_delete_row`, `restore_row`), with lifecycle hooks.
+- [x] `MongoDb::transaction(|tx| ..)`: the same methods on `MongoTx`, committed on `Ok`, aborted on an error.
+- [x] Filters lowered with SQL's NULL semantics: `ne` → `$nin: [v, null]`, `not_in` adds `$ne: null`, a comparison with NULL matches nothing, `like` → anchored regex over escaped text, `contains` matches an array element. `not` is refused (`$nor` matches NULLs).
+- [x] Soft delete stamps `$$NOW`; reads exclude, include or only see deleted documents as in SQL. Paged counts agree with SQL's.
+- [x] Types: UUIDs as binary subtype 4, decimals as Decimal128 (scale kept), timestamps as BSON datetimes (milliseconds), dates as midnight UTC, JSON as documents, arrays as arrays.
+- [x] `migrate`: a strict `$jsonSchema` validator per collection (types, NOT NULL, `max_len`), `collMod` when it exists; unique indexes partial over live documents and over documents that hold a value, as SQL's UNIQUE admits many NULLs.
+- [x] Errors: duplicate keys → `Constraint(Unique)` with the index name; validation failures → `Constraint(Check)`. Generated keys, composite keys, CHECK constraints and full-text indexes are refused with `Unsupported`.
+- [ ] Joins (`$lookup`), grouping (`$group`), eager loading, upserts and the async API.
+
+### Phase 5c — Cassandra and ScyllaDB
+
+Checked against storm `main` at `ad7b640`. storm's `DIALECTS.md` ("Cassandra and ScyllaDB run native CQL") and `runtime/caduceusdrv/cqldrv` are the reference.
+
+- [x] `cql::CqlDb` (feature `cassandra`) on dbio-cassandra's pool, with the same typed queries and row CRUD as `mongo::MongoDb`.
+- [x] Reads: a filter that pins the key with `eq` or `is_in` reads those partitions alone; any other read is a scan with plain-column equality pushed to the server (`ALLOW FILTERING`), the rest of the filter evaluated in the driver with SQL's three-valued logic (`not` included), then ordered (NULLs last ascending, as on PostgreSQL) and paged.
+- [x] Insert is `IF NOT EXISTS`. Update and delete read, then write each row with a lightweight transaction conditioned on every column it held; a row changed in between is read again and written if it still matches. An update never creates a missing row.
+- [x] NOT NULL, `max_len` and unique keys (partial over live rows on soft-delete tables) are kept by the driver; the lookup and the write are not locked together, as in storm.
+- [x] Native types (boolean, smallint, int, bigint, float, double, text, blob, uuid, timestamp, date, decimal, `list<..>`); JSON as text. storm stores timestamps as text; native timestamps are used here, ordered in the driver.
+- [x] `migrate` creates tables and adds missing columns; a column of the wrong type is refused. Unlike storm there is no `_storm_schema` table: the rules come from the compiled model.
+- [x] Tested against ScyllaDB 6.2 and Cassandra 5.0, both in CI.
+- [ ] Joins, grouping, unions, eager loading, recursive reads, versioned updates and the async API, which storm has.
+
+### Phase 5 — still to come
+
 - Sharding with the shard key in the type.
 - CLI: `stormbreaker import` (database → model source), `diff`, `verify`, `ddl`.
 - Benchmarks against sqlx, diesel and sea-orm, measured the way storm's `bench/` measures against pgx, sqlc and ent.

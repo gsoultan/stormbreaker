@@ -17,6 +17,12 @@ sqlite = ["dep:rusqlite"]
 postgres = ["dep:dbio-postgres", "dep:dbio-core"]
 # MySQL 8 and MariaDB through dbio-mysql.
 mysql = ["dep:dbio-mysql", "dep:dbio-core"]
+# Cassandra 3+ and ScyllaDB as a back end, through dbio-cassandra.
+cassandra = ["dep:dbio-cassandra"]
+# MongoDB 4.2+ as a back end, through dbio-mongo.
+mongo = ["dep:dbio-mongo"]
+# Redis (and Valkey) as the query cache's store, through dbio-redis.
+redis = ["dep:dbio-redis"]
 # The async drivers on the kinetio runtime (Linux, macOS, Windows):
 # AsyncPgDb with `postgres`, AsyncMySqlDb with `mysql`. The async API
 # itself (`stormbreaker::aio`) needs no feature.
@@ -30,9 +36,13 @@ check-postgres = ["stormbreaker-macros/check-postgres"]
 stormbreaker-macros = { path = "../stormbreaker-macros", version = "0.1.0" }
 dbio-postgres = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", default-features = false, optional = true }
 dbio-mysql = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", default-features = false, features = ["rsa"], optional = true }
+dbio-cassandra = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", default-features = false, optional = true }
+dbio-mongo = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", default-features = false, optional = true }
+dbio-redis = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", default-features = false, optional = true }
 dbio-core = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", optional = true }
 rusqlite = { version = "0.44", features = ["bundled"], optional = true }
-uuid = "1"
+uuid = { version = "1", features = ["v4"] }
+sha2 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 serde_json = "1"
 rust_decimal = { version = "1", default-features = false, features = ["std"] }

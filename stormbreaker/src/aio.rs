@@ -111,13 +111,15 @@ pub trait AsyncTransaction: AsyncExecutor + Sized {
 pub struct Offline<D>(PhantomData<fn() -> D>);
 
 impl<D> Offline<D> {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Offline(PhantomData)
     }
 }
 
 fn offline() -> Error {
-    Error::Unsupported("a lifecycle hook cannot run statements under the async API; use the blocking API".into())
+    Error::Unsupported(
+        "a lifecycle hook cannot run SQL statements under the async API or on MongoDB; use the blocking SQL API".into(),
+    )
 }
 
 impl<D: Dialect> Executor for Offline<D> {

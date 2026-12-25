@@ -253,6 +253,72 @@ stay blocking. Lifecycle hooks run under the async API with an executor
 that refuses statements: a hook that only changes the row works as before,
 and one that queries fails the call.
 
+### Query cache
+
+`qcache::Cache` wraps an executor and answers marked reads from Redis (or
+any `Store`), as storm's `qcache` does. Only reads through a `Read` view are
+cached, keyed by scope, SQL and arguments; writes name the tags they
+invalidate:
+
+```rust
+use stormbreaker::qcache::{Cache, Options, RedisStore};
+
+let db = Cache::new(pool, RedisStore::connect("redis://localhost:6379/0")?, Options::default());
+let read = db.read(Duration::from_secs(60)).tags(["products"]).scope(tenant_id);
+let list = Product::query().filter(Product::ACTIVE.eq(true)).all(&read)?;
+p.insert(&db)?;
+db.invalidate(["products"])?; // after the commit
+```
+
+A store that fails costs a cache miss, never an error.
+
+### MongoDB
+
+`mongo::MongoDb` runs the same models and typed queries against MongoDB
+through dbio-mongo. There is no SQL: queries are lowered to filter
+documents, with SQL's NULL answers kept (`ne` leaves NULLs out, as SQL's
+`<>` does).
+
+```rust
+use stormbreaker::mongo::MongoDb;
+
+let db = MongoDb::connect("mongodb://localhost:27017/shop")?;
+db.migrate(&[User::TABLE])?; // a $jsonSchema validator and the indexes
+db.insert(&mut user)?;
+let adults: Vec<User> = db.all(&User::query().filter(User::AGE.ge(18)))?;
+db.transaction(|tx| tx.update(&User::query().filter(User::ID.eq(id)), vec![User::NAME.set(name)]))?;
+```
+
+The primary key is `_id` and must come from the model (a `Uuid`, say):
+MongoDB has no sequence. Unique indexes on soft-delete tables cover live
+documents only. Timestamps are kept to the millisecond. CHECK constraints,
+full-text search, `not`, joins, grouping and eager loading are refused or
+not lowered yet. Transactions need a replica set.
+
+### Cassandra and ScyllaDB
+
+`cql::CqlDb` runs the same models and typed queries against Cassandra 3+
+and ScyllaDB through dbio-cassandra, as storm's `cqldrv` does: CQL answers
+what it can (a read by key, equality filtered at the server), and the rest
+of the filter, the order, the paging and the counts are applied in the
+driver with SQL's semantics.
+
+```rust
+use stormbreaker::cql::CqlDb;
+
+let db = CqlDb::connect("cassandra://localhost:9042/shop")?; // the keyspace must exist
+db.migrate(&[User::TABLE])?;
+db.insert(&mut user)?; // IF NOT EXISTS: a duplicate key is an error
+let n = db.update(&User::query().filter(User::AGE.lt(18)), vec![User::MINOR.set(true)])?;
+```
+
+Inserts are `IF NOT EXISTS`; updates and deletes read their rows, then
+write each with a lightweight transaction conditioned on what was read.
+NOT NULL, `max_len` and unique keys come from the model and are checked by
+the driver (a unique lookup and its write are not locked together). Each row
+is atomic; there are no transactions. The key must come from the model.
+Timestamps are kept to the millisecond.
+
 ### Migrations
 
 ```rust
@@ -280,6 +346,9 @@ with foreign keys checked before the commit.
 | `sqlite` | yes | `driver::sqlite::SqliteDb` (bundled SQLite, no system library) |
 | `postgres` | no | `driver::postgres::PgDb` |
 | `mysql` | no | `driver::mysql::MySqlDb` (MySQL 8.0.23+ and MariaDB 10.5+) |
+| `cassandra` | no | `cql::CqlDb`: Cassandra 3+ and ScyllaDB as a back end |
+| `mongo` | no | `mongo::MongoDb`: MongoDB 4.2+ as a back end |
+| `redis` | no | `qcache::RedisStore`: Redis or Valkey as the query cache's store |
 | `kinetio` | no | The async drivers: `AsyncPgDb` with `postgres`, `AsyncMySqlDb` with `mysql` (Linux, macOS, Windows) |
 | `check-sqlite` | no | `sql!` prepared against the SQLite file `STORMBREAKER_CHECK_URL` names, at compile time |
 | `check-postgres` | no | `sql!` prepared against the PostgreSQL database `STORMBREAKER_CHECK_URL` names, at compile time |

@@ -44,6 +44,8 @@ extern crate self as stormbreaker;
 
 pub mod aio;
 pub mod cache;
+#[cfg(feature = "cassandra")]
+pub mod cql;
 pub mod dialect;
 pub mod driver;
 pub mod error;
@@ -51,6 +53,9 @@ pub mod executor;
 pub mod hooks;
 pub mod migrate;
 pub mod model;
+#[cfg(feature = "mongo")]
+pub mod mongo;
+pub mod qcache;
 pub mod query;
 pub mod raw;
 pub mod schema;

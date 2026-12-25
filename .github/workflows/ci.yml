@@ -33,7 +33,15 @@ jobs:
         ports: ["3307:3306"]
         options: >-
           --health-cmd "healthcheck.sh --connect --innodb_initialized" --health-interval 5s --health-timeout 5s --health-retries 20
+      redis:
+        image: redis:7
+        ports: ["6379:6379"]
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
+      STORMBREAKER_REDIS_URL: redis://127.0.0.1:6379/0
+      STORMBREAKER_MONGO_URL: mongodb://127.0.0.1:27017/sb?directConnection=true
+      STORMBREAKER_CASSANDRA_URL: cassandra://127.0.0.1:9042/sb
       STORMBREAKER_PG_URL: postgres://sb:sb@localhost:5432/sb
       STORMBREAKER_MYSQL_URL: mysql://root:sb@127.0.0.1:3306/sb?allow-public-key-retrieval=true
     steps:
@@ -42,6 +50,26 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+      # A one-member replica set: transactions need one, and a service
+      # container cannot be given --replSet.
+      - name: MongoDB
+        run: |
+          docker run -d --name mongo -p 27017:27017 mongo:7 --replSet rs0 --bind_ip_all
+          for i in $(seq 1 30); do docker exec mongo mongosh --quiet --eval 'db.runCommand({ping:1})' && break; sleep 2; done
+          docker exec mongo mongosh --quiet --eval 'rs.initiate({_id:"rs0",members:[{_id:0,host:"127.0.0.1:27017"}]})'
+          for i in $(seq 1 30); do [ "$(docker exec mongo mongosh --quiet --eval 'db.hello().isWritablePrimary')" = true ] && break; sleep 2; done
+      # ScyllaDB for the main run, Cassandra 5 for its own step below; both
+      # need arguments a service container cannot take.
+      - name: ScyllaDB and Cassandra
+        run: |
+          docker run -d --name scylla -p 9042:9042 scylladb/scylla:6.2 --smp 1 --memory 750M --overprovisioned 1 --developer-mode 1
+          docker run -d --name cassandra -p 9043:9042 -e MAX_HEAP_SIZE=512M -e HEAP_NEWSIZE=128M cassandra:5
+          for c in scylla cassandra; do
+            for i in $(seq 1 60); do
+              docker exec $c cqlsh -e "CREATE KEYSPACE IF NOT EXISTS sb WITH replication = {'class':'SimpleStrategy','replication_factor':1}" && break
+              sleep 5
+            done
+          done
       - run: cargo fmt --all --check
       - run: cargo clippy --all-features --all-targets -- -D warnings
       - run: cargo test --all-features
@@ -52,3 +80,7 @@ jobs:
           cargo test --all-features -p stormbreaker
           --test mysql --test phase2_mysql --test phase3_mysql --test phase3b_mysql --test phase3c_mysql
           --test phase4_mysql --test async_mysql
+      - name: Cassandra suite on Cassandra 5
+        env:
+          STORMBREAKER_CASSANDRA_URL: cassandra://127.0.0.1:9043/sb
+        run: cargo test --all-features -p stormbreaker --test cassandra
