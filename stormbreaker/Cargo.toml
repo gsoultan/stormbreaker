@@ -15,6 +15,10 @@ default = ["sqlite"]
 sqlite = ["dep:rusqlite"]
 # PostgreSQL through dbio-postgres, the Rust port of caduceus.
 postgres = ["dep:dbio-postgres", "dep:dbio-core"]
+# `sql!` checked at compile time against the dev database that
+# STORMBREAKER_CHECK_URL names: `sqlite:path/to/dev.db` or `postgres://...`.
+check-sqlite = ["stormbreaker-macros/check-sqlite"]
+check-postgres = ["stormbreaker-macros/check-postgres"]
 
 [dependencies]
 stormbreaker-macros = { path = "../stormbreaker-macros", version = "0.1.0" }

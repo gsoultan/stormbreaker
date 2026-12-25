@@ -504,6 +504,39 @@ enum Kind {
     Restore,
 }
 
+/// Writes `AGG("col")`, cast so the result decodes as the column's Rust type
+/// (SUM widens to the widest type of its family) or, for AVG, as `f64`.
+fn push_agg<D: Dialect>(s: &mut String, f: Agg, col: &str, ty: ColumnType) {
+    let mut inner = String::from(match f {
+        Agg::Sum => "SUM(",
+        Agg::Avg => "AVG(",
+        Agg::Min => "MIN(",
+        Agg::Max => "MAX(",
+    });
+    D::quote(&mut inner, col);
+    inner.push(')');
+    match agg_cast(f, ty) {
+        Some(ty) => {
+            s.push_str("CAST(");
+            s.push_str(&inner);
+            s.push_str(" AS ");
+            s.push_str(&D::cast_type(ty));
+            s.push(')');
+        }
+        None => s.push_str(&inner),
+    }
+}
+
+/// The type an aggregate is cast to, if any.
+fn agg_cast(f: Agg, ty: ColumnType) -> Option<ColumnType> {
+    match (f, ty) {
+        (Agg::Avg, _) => Some(ColumnType::Double),
+        (Agg::Sum, ColumnType::SmallInt | ColumnType::Int | ColumnType::BigInt) => Some(ColumnType::BigInt),
+        (Agg::Sum, ColumnType::Real | ColumnType::Double) => Some(ColumnType::Double),
+        _ => None,
+    }
+}
+
 /// A query over one model's table. Start one with [`Model::query`].
 ///
 /// On a model with a `#[storm(soft_delete)]` column, every query leaves out
@@ -666,9 +699,14 @@ impl<M: Model> Select<M> {
     }
 
     fn render<D: Dialect>(&self, kind: Kind, assigns: &[Assign<M>]) -> String {
+        self.render_at::<D>(kind, assigns, &mut 0)
+    }
+
+    /// Renders with placeholders numbered after `n`, for a statement that
+    /// embeds this one.
+    fn render_at<D: Dialect>(&self, kind: Kind, assigns: &[Assign<M>], n: &mut usize) -> String {
         let t = M::TABLE;
         let mut s = String::with_capacity(128);
-        let mut n = 0usize;
         match kind {
             Kind::Select => {
                 s.push_str("SELECT ");
@@ -690,35 +728,8 @@ impl<M: Model> Select<M> {
                 D::quote(&mut s, t.name);
             }
             Kind::Aggregate(f, c) => {
-                let col = t.columns[c];
-                let mut inner = String::from(match f {
-                    Agg::Sum => "SUM(",
-                    Agg::Avg => "AVG(",
-                    Agg::Min => "MIN(",
-                    Agg::Max => "MAX(",
-                });
-                D::quote(&mut inner, col.name);
-                inner.push(')');
-                // SUM widens to the engine's widest type of the family and
-                // AVG of integers is a decimal on some engines: cast both, so
-                // the result decodes as the column's Rust type or as f64.
-                let cast = match (f, col.ty) {
-                    (Agg::Avg, _) => Some(ColumnType::Double),
-                    (Agg::Sum, ColumnType::SmallInt | ColumnType::Int | ColumnType::BigInt) => Some(ColumnType::BigInt),
-                    (Agg::Sum, ColumnType::Real | ColumnType::Double) => Some(ColumnType::Double),
-                    _ => None,
-                };
                 s.push_str("SELECT ");
-                match cast {
-                    Some(ty) => {
-                        s.push_str("CAST(");
-                        s.push_str(&inner);
-                        s.push_str(" AS ");
-                        s.push_str(&D::cast_type(ty));
-                        s.push(')');
-                    }
-                    None => s.push_str(&inner),
-                }
+                push_agg::<D>(&mut s, f, t.columns[c].name, t.columns[c].ty);
                 s.push_str(" FROM ");
                 D::quote(&mut s, t.name);
             }
@@ -754,14 +765,14 @@ impl<M: Model> Select<M> {
                     }
                     D::quote(&mut s, t.columns[a.col].name);
                     s.push_str(" = ");
-                    n += 1;
-                    D::placeholder(&mut s, n);
+                    *n += 1;
+                    D::placeholder(&mut s, *n);
                 }
             }
         }
         if let Some(e) = &self.effective_filter() {
             s.push_str(" WHERE ");
-            e.render::<D>(t, None, &mut s, &mut n);
+            e.render::<D>(t, None, &mut s, n);
         }
         if let Kind::CountBy(c) = kind {
             s.push_str(" GROUP BY ");
@@ -779,16 +790,16 @@ impl<M: Model> Select<M> {
             }
             if self.limit.is_some() {
                 s.push_str(" LIMIT ");
-                n += 1;
-                D::placeholder(&mut s, n);
+                *n += 1;
+                D::placeholder(&mut s, *n);
             }
             if self.offset.is_some() {
                 if self.limit.is_none() {
                     D::no_limit(&mut s);
                 }
                 s.push_str(" OFFSET ");
-                n += 1;
-                D::placeholder(&mut s, n);
+                *n += 1;
+                D::placeholder(&mut s, *n);
             }
             if let Some(l) = self.lock {
                 D::lock_clause(&mut s, l.share, l.wait);
@@ -943,6 +954,54 @@ impl<M: Model> Select<M> {
     /// A LEFT JOIN: every row of `M`, with its row of `O` or `None`.
     pub fn left_join<O: Model, T: JoinKey<U>, U>(self, on: (Col<M, T>, Col<O, U>)) -> LeftJoin<M, O> {
         LeftJoin(Join::new(self, on.0.index, on.1.index, true))
+    }
+
+    /// Groups the matching rows by `key`, for aggregates per group and a
+    /// `HAVING` condition on them. The groups come in `key` order.
+    pub fn group_by<K: SqlType>(self, key: Col<M, K>) -> Grouped<M, K> {
+        Grouped {
+            rows: self,
+            key: key.index,
+            having: Vec::new(),
+            limit: None,
+            _k: PhantomData,
+        }
+    }
+
+    /// `self UNION other`: the rows of both, duplicates removed. Each side
+    /// keeps its own filter, order and limit.
+    pub fn union(self, other: Select<M>) -> Union<M> {
+        Union::new(self).union(other)
+    }
+
+    /// `self UNION ALL other`: the rows of both, duplicates kept.
+    pub fn union_all(self, other: Select<M>) -> Union<M> {
+        Union::new(self).union_all(other)
+    }
+
+    /// Loads, with each row, the rows of `C` linked to it through a join
+    /// table `J`: `left` holds this row's primary key and `right` holds the
+    /// value of `target` in `C`. Three queries, however many rows.
+    ///
+    /// ```ignore
+    /// let posts: Vec<(Post, Vec<Tag>)> = Post::query()
+    ///     .with_many_through(PostTag::POST_ID, PostTag::TAG_ID, Tag::ID)
+    ///     .all(&db)?;
+    /// ```
+    pub fn with_many_through<J: Model, C: Model, A, B: JoinKey<T>, T>(
+        self,
+        left: Col<J, A>,
+        right: Col<J, B>,
+        target: Col<C, T>,
+    ) -> WithManyThrough<M, J, C> {
+        WithManyThrough {
+            parents: self,
+            children: Select::new(),
+            left: left.index,
+            right: right.index,
+            target: target.index,
+            _j: PhantomData,
+        }
     }
 
     /// Loads, with each row, the rows of `C` whose foreign key `fk` holds
@@ -1495,5 +1554,519 @@ impl<M: Model, O: Model> LeftJoin<M, O> {
     /// Every matching row of `M`, with its row of `O` or `None`.
     pub fn all<E: Executor + ?Sized>(&self, db: &E) -> Result<Vec<(M, Option<O>)>> {
         self.0.rows(db)
+    }
+}
+
+/// A grouped query. Start one with [`Select::group_by`].
+#[derive(Debug)]
+pub struct Grouped<M, K> {
+    rows: Select<M>,
+    key: usize,
+    having: Vec<Having<M>>,
+    limit: Option<u64>,
+    _k: PhantomData<fn() -> K>,
+}
+
+impl<M, K> Clone for Grouped<M, K> {
+    fn clone(&self) -> Self {
+        Grouped {
+            rows: self.rows.clone(),
+            key: self.key,
+            having: self.having.clone(),
+            limit: self.limit,
+            _k: PhantomData,
+        }
+    }
+}
+
+/// What a `HAVING` condition measures in each group.
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+enum Measure {
+    Count,
+    Of(Agg, usize),
+}
+
+/// An aggregate over each group, to compare in a `HAVING` condition:
+/// `Aggregate::count().gt(3)` or `Aggregate::sum(Player::SCORE).ge(100)`.
+#[derive(Debug)]
+pub struct Aggregate<M, T> {
+    measure: Measure,
+    _m: PhantomData<fn() -> (M, T)>,
+}
+
+impl<M, T> Clone for Aggregate<M, T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<M, T> Copy for Aggregate<M, T> {}
+
+impl<M> Aggregate<M, i64> {
+    /// `COUNT(*)`.
+    pub fn count() -> Self {
+        Aggregate {
+            measure: Measure::Count,
+            _m: PhantomData,
+        }
+    }
+}
+
+impl<M, T> Aggregate<M, T> {
+    fn of(f: Agg, col: usize) -> Self {
+        Aggregate {
+            measure: Measure::Of(f, col),
+            _m: PhantomData,
+        }
+    }
+
+    /// `SUM(col)`.
+    pub fn sum(col: Col<M, T>) -> Self {
+        Self::of(Agg::Sum, col.index)
+    }
+
+    /// `MIN(col)`.
+    pub fn min(col: Col<M, T>) -> Self {
+        Self::of(Agg::Min, col.index)
+    }
+
+    /// `MAX(col)`.
+    pub fn max(col: Col<M, T>) -> Self {
+        Self::of(Agg::Max, col.index)
+    }
+}
+
+impl<M> Aggregate<M, f64> {
+    /// `AVG(col)`, compared as `f64`.
+    pub fn avg<C>(col: Col<M, C>) -> Self {
+        Self::of(Agg::Avg, col.index)
+    }
+}
+
+impl<M: Model, T: SqlType> Aggregate<M, T> {
+    fn cmp(self, op: CmpOp, v: T) -> Having<M> {
+        // Compare in the type the aggregate is cast to, so the engine sees
+        // matching types on both sides.
+        let mut arg = v.to_value();
+        if let Measure::Of(f, c) = self.measure {
+            arg = match (agg_cast(f, M::TABLE.columns[c].ty), arg) {
+                (Some(ColumnType::BigInt), Value::I16(x)) => Value::I64(x.into()),
+                (Some(ColumnType::BigInt), Value::I32(x)) => Value::I64(x.into()),
+                (Some(ColumnType::Double), Value::F32(x)) => Value::F64(x.into()),
+                (_, a) => a,
+            };
+        }
+        Having {
+            measure: self.measure,
+            op,
+            arg,
+            _m: PhantomData,
+        }
+    }
+
+    /// `= v`.
+    pub fn eq(self, v: impl Into<T>) -> Having<M> {
+        self.cmp(CmpOp::Eq, v.into())
+    }
+    /// `<> v`.
+    pub fn ne(self, v: impl Into<T>) -> Having<M> {
+        self.cmp(CmpOp::Ne, v.into())
+    }
+    /// `< v`.
+    pub fn lt(self, v: impl Into<T>) -> Having<M> {
+        self.cmp(CmpOp::Lt, v.into())
+    }
+    /// `<= v`.
+    pub fn le(self, v: impl Into<T>) -> Having<M> {
+        self.cmp(CmpOp::Le, v.into())
+    }
+    /// `> v`.
+    pub fn gt(self, v: impl Into<T>) -> Having<M> {
+        self.cmp(CmpOp::Gt, v.into())
+    }
+    /// `>= v`.
+    pub fn ge(self, v: impl Into<T>) -> Having<M> {
+        self.cmp(CmpOp::Ge, v.into())
+    }
+}
+
+/// One `HAVING` condition. Build one from an [`Aggregate`].
+#[derive(Debug)]
+pub struct Having<M> {
+    measure: Measure,
+    op: CmpOp,
+    arg: Value,
+    _m: PhantomData<fn() -> M>,
+}
+
+impl<M> Clone for Having<M> {
+    fn clone(&self) -> Self {
+        Having {
+            measure: self.measure,
+            op: self.op,
+            arg: self.arg.clone(),
+            _m: PhantomData,
+        }
+    }
+}
+
+fn push_measure<D: Dialect>(s: &mut String, t: &TableDef, m: Measure) {
+    match m {
+        Measure::Count => s.push_str("COUNT(*)"),
+        Measure::Of(f, c) => push_agg::<D>(s, f, t.columns[c].name, t.columns[c].ty),
+    }
+}
+
+impl<M: Model, K: SqlType> Grouped<M, K> {
+    /// Keeps only the groups that meet `h`. Conditions add up with `AND`.
+    pub fn having(mut self, h: Having<M>) -> Self {
+        self.having.push(h);
+        self
+    }
+
+    /// At most `n` groups.
+    pub fn limit(mut self, n: u64) -> Self {
+        self.limit = Some(n);
+        self
+    }
+
+    fn build<D: Dialect>(&self, m: Measure) -> Result<(std::sync::Arc<str>, Vec<Value>)> {
+        if self.rows.lock.is_some() {
+            return Err(Error::Unsupported("row locks on a grouped query".into()));
+        }
+        if self.having.iter().any(|h| h.arg.is_null()) {
+            return Err(Error::Unsupported("a HAVING comparison with NULL".into()));
+        }
+        let filter = self.rows.effective_filter();
+        let mut h = DefaultHasher::new();
+        "group".hash(&mut h);
+        (self.key, m, self.limit.is_some()).hash(&mut h);
+        match &filter {
+            Some(e) => {
+                true.hash(&mut h);
+                e.shape(&mut h);
+            }
+            None => false.hash(&mut h),
+        }
+        for x in &self.having {
+            (x.measure, x.op).hash(&mut h);
+        }
+        let t = M::TABLE;
+        let sql = cache::sql_for::<M, D>(h.finish(), || {
+            let mut s = String::from("SELECT ");
+            let key = t.columns[self.key].name;
+            D::quote(&mut s, key);
+            s.push_str(", ");
+            push_measure::<D>(&mut s, t, m);
+            s.push_str(" FROM ");
+            D::quote(&mut s, t.name);
+            let mut n = 0usize;
+            if let Some(e) = &filter {
+                s.push_str(" WHERE ");
+                e.render::<D>(t, None, &mut s, &mut n);
+            }
+            s.push_str(" GROUP BY ");
+            D::quote(&mut s, key);
+            for (i, x) in self.having.iter().enumerate() {
+                s.push_str(if i == 0 { " HAVING " } else { " AND " });
+                push_measure::<D>(&mut s, t, x.measure);
+                s.push_str(x.op.sql());
+                n += 1;
+                D::placeholder(&mut s, n);
+            }
+            s.push_str(" ORDER BY ");
+            D::quote(&mut s, key);
+            if self.limit.is_some() {
+                s.push_str(" LIMIT ");
+                n += 1;
+                D::placeholder(&mut s, n);
+            }
+            s
+        });
+        let mut args = Vec::new();
+        if let Some(e) = &filter {
+            e.bind::<D>(&mut args);
+        }
+        args.extend(self.having.iter().map(|x| x.arg.clone()));
+        if let Some(l) = self.limit {
+            args.push(Value::I64(l.min(i64::MAX as u64) as i64));
+        }
+        Ok((sql, args))
+    }
+
+    fn run<E: Executor + ?Sized, V>(&self, db: &E, m: Measure, f: impl Fn(Value) -> Result<V>) -> Result<Vec<(K, V)>> {
+        let (sql, args) = self.build::<E::Dialect>(m)?;
+        db.query(&sql, &args)?
+            .into_iter()
+            .map(|r| {
+                let mut it = r.into_iter();
+                let k = it.next().ok_or(Error::NotFound)?;
+                let v = it.next().ok_or(Error::NotFound)?;
+                Ok((K::from_value(k)?, f(v)?))
+            })
+            .collect()
+    }
+
+    /// The SELECT for `COUNT(*)` per group, for dialect `D`.
+    pub fn to_sql<D: Dialect>(&self) -> Result<(String, Vec<Value>)> {
+        let (s, a) = self.build::<D>(Measure::Count)?;
+        Ok((s.to_string(), a))
+    }
+
+    /// How many rows each group holds.
+    pub fn count<E: Executor + ?Sized>(&self, db: &E) -> Result<Vec<(K, i64)>> {
+        self.run(db, Measure::Count, |v| Ok(i64::from_value(v)?))
+    }
+
+    /// `SUM(col)` per group.
+    pub fn sum<E: Executor + ?Sized, T: SqlType>(&self, db: &E, col: Col<M, T>) -> Result<Vec<(K, Option<T>)>> {
+        self.run(db, Measure::Of(Agg::Sum, col.index), decode_opt)
+    }
+
+    /// `AVG(col)` per group, as `f64`.
+    pub fn avg<E: Executor + ?Sized, T>(&self, db: &E, col: Col<M, T>) -> Result<Vec<(K, Option<f64>)>> {
+        self.run(db, Measure::Of(Agg::Avg, col.index), decode_opt)
+    }
+
+    /// `MIN(col)` per group.
+    pub fn min<E: Executor + ?Sized, T: SqlType>(&self, db: &E, col: Col<M, T>) -> Result<Vec<(K, Option<T>)>> {
+        self.run(db, Measure::Of(Agg::Min, col.index), decode_opt)
+    }
+
+    /// `MAX(col)` per group.
+    pub fn max<E: Executor + ?Sized, T: SqlType>(&self, db: &E, col: Col<M, T>) -> Result<Vec<(K, Option<T>)>> {
+        self.run(db, Measure::Of(Agg::Max, col.index), decode_opt)
+    }
+}
+
+/// Queries over one model combined with `UNION` or `UNION ALL`. Start one
+/// with [`Select::union`] or [`Select::union_all`].
+#[derive(Debug)]
+pub struct Union<M> {
+    parts: Vec<(Select<M>, bool)>,
+    order: Vec<(usize, bool)>,
+    limit: Option<u64>,
+    offset: Option<u64>,
+}
+
+impl<M> Clone for Union<M> {
+    fn clone(&self) -> Self {
+        Union {
+            parts: self.parts.clone(),
+            order: self.order.clone(),
+            limit: self.limit,
+            offset: self.offset,
+        }
+    }
+}
+
+impl<M: Model> Union<M> {
+    fn new(first: Select<M>) -> Self {
+        Union {
+            parts: vec![(first, false)],
+            order: Vec::new(),
+            limit: None,
+            offset: None,
+        }
+    }
+
+    /// Adds `UNION other`.
+    pub fn union(mut self, other: Select<M>) -> Self {
+        self.parts.push((other, false));
+        self
+    }
+
+    /// Adds `UNION ALL other`.
+    pub fn union_all(mut self, other: Select<M>) -> Self {
+        self.parts.push((other, true));
+        self
+    }
+
+    /// Orders the combined rows.
+    pub fn order_by(mut self, o: Order<M>) -> Self {
+        self.order.push((o.col, o.desc));
+        self
+    }
+
+    /// At most `n` of the combined rows.
+    pub fn limit(mut self, n: u64) -> Self {
+        self.limit = Some(n);
+        self
+    }
+
+    /// Skips the first `n` of the combined rows.
+    pub fn offset(mut self, n: u64) -> Self {
+        self.offset = Some(n);
+        self
+    }
+
+    fn build<D: Dialect>(&self) -> Result<(std::sync::Arc<str>, Vec<Value>)> {
+        let mut h = DefaultHasher::new();
+        "union".hash(&mut h);
+        for (q, all) in &self.parts {
+            if q.lock.is_some() {
+                return Err(Error::Unsupported("row locks in a union".into()));
+            }
+            if let Some(c) = q.filter.as_ref().and_then(|e| e.unindexed_match(M::TABLE)) {
+                return Err(Error::Unsupported(format!(
+                    "{}.{c} has no full-text index; mark it #[storm(fulltext)]",
+                    M::TABLE.name
+                )));
+            }
+            (q.shape(Kind::Select, &[]), all).hash(&mut h);
+        }
+        (&self.order, self.limit.is_some(), self.offset.is_some()).hash(&mut h);
+        let t = M::TABLE;
+        let sql = cache::sql_for::<M, D>(h.finish(), || {
+            let mut s = String::new();
+            let mut n = 0usize;
+            for (i, (q, all)) in self.parts.iter().enumerate() {
+                if i > 0 {
+                    s.push_str(if *all { " UNION ALL " } else { " UNION " });
+                }
+                // Each side in a subquery, so its own ORDER BY and LIMIT
+                // stay its own on every engine.
+                s.push_str("SELECT * FROM (");
+                s.push_str(&q.render_at::<D>(Kind::Select, &[], &mut n));
+                s.push_str(") AS ");
+                D::quote(&mut s, &format!("u{i}"));
+            }
+            for (i, (c, desc)) in self.order.iter().enumerate() {
+                s.push_str(if i == 0 { " ORDER BY " } else { ", " });
+                D::quote(&mut s, t.columns[*c].name);
+                if *desc {
+                    s.push_str(" DESC");
+                }
+            }
+            if self.limit.is_some() {
+                s.push_str(" LIMIT ");
+                n += 1;
+                D::placeholder(&mut s, n);
+            }
+            if self.offset.is_some() {
+                if self.limit.is_none() {
+                    D::no_limit(&mut s);
+                }
+                s.push_str(" OFFSET ");
+                n += 1;
+                D::placeholder(&mut s, n);
+            }
+            s
+        });
+        let mut args = Vec::new();
+        for (q, _) in &self.parts {
+            args.extend(q.args::<D>(Kind::Select, &[]));
+        }
+        if let Some(l) = self.limit {
+            args.push(Value::I64(l.min(i64::MAX as u64) as i64));
+        }
+        if let Some(o) = self.offset {
+            args.push(Value::I64(o.min(i64::MAX as u64) as i64));
+        }
+        Ok((sql, args))
+    }
+
+    /// The statement and its arguments, for dialect `D`.
+    pub fn to_sql<D: Dialect>(&self) -> Result<(String, Vec<Value>)> {
+        let (s, a) = self.build::<D>()?;
+        Ok((s.to_string(), a))
+    }
+
+    /// The combined rows. Runs `after_find` on each.
+    pub fn all<E: Executor + ?Sized>(&self, db: &E) -> Result<Vec<M>> {
+        let (sql, args) = self.build::<E::Dialect>()?;
+        let mut out = db
+            .query(&sql, &args)?
+            .into_iter()
+            .map(M::from_row)
+            .collect::<Result<Vec<M>>>()?;
+        for m in &mut out {
+            m.__after_find(db)?;
+        }
+        Ok(out)
+    }
+
+    /// How many combined rows there are.
+    pub fn count<E: Executor + ?Sized>(&self, db: &E) -> Result<i64> {
+        let (sql, args) = self.build::<E::Dialect>()?;
+        let wrapped = format!("SELECT COUNT(*) FROM ({sql}) AS \"uc\"");
+        let v = db
+            .query(&wrapped, &args)?
+            .into_iter()
+            .next()
+            .and_then(|r| r.into_iter().next())
+            .ok_or(Error::NotFound)?;
+        Ok(i64::from_value(v)?)
+    }
+}
+
+/// A query for rows of `M` with the rows of `C` linked to them through a
+/// join table `J`. See [`Select::with_many_through`].
+#[derive(Debug)]
+pub struct WithManyThrough<M, J, C> {
+    parents: Select<M>,
+    children: Select<C>,
+    left: usize,
+    right: usize,
+    target: usize,
+    _j: PhantomData<fn() -> J>,
+}
+
+impl<M: Model, J: Model, C: Model + Clone> WithManyThrough<M, J, C> {
+    /// Narrows or orders the linked rows. A limit applies to all of them
+    /// together, not to each row's.
+    pub fn children(mut self, f: impl FnOnce(Select<C>) -> Select<C>) -> Self {
+        self.children = f(self.children);
+        self
+    }
+
+    /// Every matching row of `M`, each with its linked rows of `C`, in the
+    /// order the children query returns them.
+    pub fn all<E: Executor + ?Sized>(&self, db: &E) -> Result<Vec<(M, Vec<C>)>> {
+        let pk = primary_key::<M>()?;
+        let parents = self.parents.all(db)?;
+        let mut slot = std::collections::HashMap::new();
+        let keys: Vec<Value> = parents.iter().map(|p| p.to_values().swap_remove(pk)).collect();
+        for (i, k) in keys.iter().enumerate() {
+            if let Some(k) = key_of(k) {
+                slot.insert(k, i);
+            }
+        }
+        let mut out: Vec<(M, Vec<C>)> = parents.into_iter().map(|p| (p, Vec::new())).collect();
+        // The links, as (parent key, child key) pairs only.
+        let mut owners: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+        let mut wanted = Vec::new();
+        for chunk in distinct(keys.into_iter()).chunks(KEYS_PER_QUERY) {
+            let q = Select::<J> {
+                filter: Some(Expr::In {
+                    col: self.left,
+                    args: chunk.to_vec(),
+                    negated: false,
+                }),
+                project: vec![self.left, self.right],
+                ..Select::new()
+            };
+            let (sql, args) = q.build::<E::Dialect>(Kind::Select, &[])?;
+            for row in db.query(&sql, &args)? {
+                let mut it = row.into_iter();
+                let (l, r) = (it.next().ok_or(Error::NotFound)?, it.next().ok_or(Error::NotFound)?);
+                if let (Some(&i), Some(rk)) = (key_of(&l).as_ref().and_then(|k| slot.get(k)), key_of(&r)) {
+                    let list = owners.entry(rk).or_default();
+                    if !list.contains(&i) {
+                        list.push(i);
+                    }
+                    wanted.push(r);
+                }
+            }
+        }
+        for c in load_in(&self.children, self.target, distinct(wanted.into_iter()), db)? {
+            let k = key_of(&c.to_values().swap_remove(self.target));
+            if let Some(list) = k.as_ref().and_then(|k| owners.get(k)) {
+                for &i in list {
+                    out[i].1.push(c.clone());
+                }
+            }
+        }
+        Ok(out)
     }
 }

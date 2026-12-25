@@ -59,7 +59,8 @@ pub use error::{ConstraintError, ConstraintKind, DecodeError, Error, Result};
 pub use executor::{Database, Executor, Transaction};
 pub use model::{Crud, Hooks, Model, OnConflict, Tracked};
 pub use query::{
-    AnyCol, Assign, Col, Columns, Join, JoinKey, LeftJoin, LockWait, Order, Pred, Select, WithMany, WithOne,
+    Aggregate, AnyCol, Assign, Col, Columns, Grouped, Having, Join, JoinKey, LeftJoin, LockWait, Order, Pred, Select,
+    Union, WithMany, WithManyThrough, WithOne,
 };
 pub use stormbreaker_macros::{sql, Model};
 pub use value::{Row, SqlType, Value};
