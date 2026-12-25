@@ -6,9 +6,10 @@
 //! a bulk load, with a transaction contract beside it rather than inside it
 //! (storm's ADR-0011).
 //!
-//! The port blocks, as storm's does in Go and as dbio's connections do. Call
-//! it from a thread, or from an async task through your runtime's
-//! `spawn_blocking`.
+//! The port blocks, as storm's does in Go and as dbio's blocking connections
+//! do. Call it from a thread, or from an async task through your runtime's
+//! `spawn_blocking`; on dbio's kinetio runtime, use the async port in
+//! [`aio`](crate::aio) instead.
 
 use crate::dialect::Dialect;
 use crate::error::Result;

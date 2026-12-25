@@ -21,15 +21,16 @@ A compile-time ORM for Rust — a port of [storm](https://github.com/gsoultan/st
 
 ## Status
 
-**Phases 1 to 4a of the port.** PostgreSQL and MySQL/MariaDB (both on
+**Phases 1 to 4 of the port.** PostgreSQL and MySQL/MariaDB (both on
 [dbio](https://github.com/gsoultan/dbio)) and SQLite (on rusqlite) at run
 time, with guarded migrations on all three. Upsert, bulk insert, soft delete, row locking, foreign keys,
 CHECK constraints and defaults, full-text search, dirty tracking, aggregates,
 relations (including many-to-many), two-table joins, projections, grouping
 with `HAVING`, unions, raw SQL with `sql!` (optionally checked against a
 dev database at build time), bulk load
-with `copy_from`, statement and lifecycle hooks, and uuid, time, json and decimal
-columns. The API is blocking, as storm's is. See [docs/PORT-PLAN.md](docs/PORT-PLAN.md)
+with `copy_from`, statement and lifecycle hooks, and uuid, time, json, decimal
+and array columns. The API is blocking, as storm's is, with an async one
+beside it on dbio's kinetio runtime. See [docs/PORT-PLAN.md](docs/PORT-PLAN.md)
 for what is ported, what is next, and how storm's design maps to Rust.
 
 ## Example
@@ -208,6 +209,50 @@ To check every `sql!` statement while it compiles, enable `check-sqlite` or
 database (`sqlite:dev.db` or `postgres://...`). Statements are prepared,
 never run.
 
+### Array columns
+
+```rust
+#[derive(Model)]
+#[storm(table = "posts")]
+struct Post {
+    #[storm(primary_key, auto_increment)]
+    id: i64,
+    tags: Vec<String>,         // text[] on PostgreSQL, JSON on MySQL and SQLite
+    scores: Option<Vec<i32>>,
+}
+
+let tagged = Post::query().filter(Post::TAGS.contains("rust")).all(&db)?;
+```
+
+`Vec<T>` of `bool`, `i16`, `i32`, `i64`, `f32`, `f64`, `String` or `Uuid`.
+
+### Async
+
+With the `kinetio` feature, `AsyncPgDb` and `AsyncMySqlDb` run the same
+queries and CRUD awaited, on dbio's thread-per-core kinetio runtime. Each
+call is its blocking namesake with `_async`, built by the same code into
+the same statements:
+
+```rust
+use stormbreaker::aio::{AsyncCrud, AsyncDatabase, AsyncTransaction};
+use stormbreaker::driver::postgres::AsyncPgDb;
+
+kinetio::block_on(async {
+    let db = AsyncPgDb::connect("postgres://app:secret@localhost/app").await?;
+    let tx = db.begin().await?;
+    let mut u = User { id: 0, email: "a@example.com".into(), name: None };
+    u.insert_async(&tx).await?;
+    let n = User::query().filter(User::EMAIL.like("%@example.com")).count_async(&tx).await?;
+    tx.commit().await
+})?;
+```
+
+A connection belongs to the core that opened it, so give each core its own
+pool. Migrations, joins, grouping, unions, eager loading and `copy_from`
+stay blocking. Lifecycle hooks run under the async API with an executor
+that refuses statements: a hook that only changes the row works as before,
+and one that queries fails the call.
+
 ### Migrations
 
 ```rust
@@ -234,7 +279,8 @@ with foreign keys checked before the commit.
 |---|---|---|
 | `sqlite` | yes | `driver::sqlite::SqliteDb` (bundled SQLite, no system library) |
 | `postgres` | no | `driver::postgres::PgDb` |
-| `mysql` | no | `driver::mysql::MySqlDb` (MySQL 8.0.19+ and MariaDB 10.5+) |
+| `mysql` | no | `driver::mysql::MySqlDb` (MySQL 8.0.23+ and MariaDB 10.5+) |
+| `kinetio` | no | The async drivers: `AsyncPgDb` with `postgres`, `AsyncMySqlDb` with `mysql` (Linux, macOS, Windows) |
 | `check-sqlite` | no | `sql!` prepared against the SQLite file `STORMBREAKER_CHECK_URL` names, at compile time |
 | `check-postgres` | no | `sql!` prepared against the PostgreSQL database `STORMBREAKER_CHECK_URL` names, at compile time |
 

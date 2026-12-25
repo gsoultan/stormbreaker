@@ -51,3 +51,4 @@ jobs:
         run: >-
           cargo test --all-features -p stormbreaker
           --test mysql --test phase2_mysql --test phase3_mysql --test phase3b_mysql --test phase3c_mysql
+          --test phase4_mysql --test async_mysql

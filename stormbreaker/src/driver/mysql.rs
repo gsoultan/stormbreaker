@@ -374,3 +374,198 @@ mod tests {
         );
     }
 }
+
+#[cfg(feature = "kinetio")]
+pub use self::kinetio::{AsyncMySqlDb, AsyncMySqlTx};
+
+/// The async driver, on the kinetio runtime.
+#[cfg(feature = "kinetio")]
+mod kinetio {
+    use std::cell::RefCell;
+
+    use dbio_mysql::kinetio::{Conn, Pool, PooledConn};
+    use dbio_mysql::{PoolConfig, ToSql};
+
+    use super::{ended, map_err, params, pool_err, read_row};
+    use crate::aio::{AsyncDatabase, AsyncExecutor, AsyncTransaction};
+    use crate::dialect::MySql;
+    use crate::error::{Error, Result};
+    use crate::value::{Row, Value};
+
+    /// A pool of connections to one MySQL or MariaDB database for the
+    /// current kinetio core. Clone it freely on that core; give each core
+    /// its own.
+    #[derive(Clone)]
+    pub struct AsyncMySqlDb {
+        pool: Pool,
+    }
+
+    impl std::fmt::Debug for AsyncMySqlDb {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("AsyncMySqlDb(..)")
+        }
+    }
+
+    impl AsyncMySqlDb {
+        /// Connects a pool to a URL such as `mysql://user:pass@host/db`,
+        /// opening the first connection now.
+        pub async fn connect(url: &str) -> Result<Self> {
+            Self::connect_with(url, PoolConfig::default()).await
+        }
+
+        /// Connects with your own pool settings.
+        pub async fn connect_with(url: &str, config: PoolConfig) -> Result<Self> {
+            let pool = dbio_mysql::kinetio::pool(url, config).map_err(map_err)?;
+            pool.get().await.map_err(pool_err)?;
+            Ok(AsyncMySqlDb { pool })
+        }
+
+        /// Wraps a pool you configured yourself.
+        pub fn from_pool(pool: Pool) -> Self {
+            AsyncMySqlDb { pool }
+        }
+
+        /// The underlying dbio pool.
+        pub fn pool(&self) -> &Pool {
+            &self.pool
+        }
+
+        /// Closes the pool: idle connections now, lent ones as they come
+        /// back.
+        pub fn close(&self) {
+            self.pool.close()
+        }
+    }
+
+    impl AsyncExecutor for AsyncMySqlDb {
+        type Dialect = MySql;
+
+        async fn query(&self, sql: &str, args: &[Value]) -> Result<Vec<Row>> {
+            let mut conn = self.pool.get().await.map_err(pool_err)?;
+            query(&mut conn, sql, args).await
+        }
+
+        async fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {
+            let mut conn = self.pool.get().await.map_err(pool_err)?;
+            execute(&mut conn, sql, args).await
+        }
+
+        async fn insert_keys(&self, sql: &str, args: &[Value], rows: usize) -> Result<Vec<Value>> {
+            let mut conn = self.pool.get().await.map_err(pool_err)?;
+            insert_keys(&mut conn, sql, args, rows).await
+        }
+    }
+
+    impl AsyncDatabase for AsyncMySqlDb {
+        type Tx = AsyncMySqlTx;
+
+        async fn begin(&self) -> Result<AsyncMySqlTx> {
+            let mut conn = self.pool.get().await.map_err(pool_err)?;
+            conn.execute("START TRANSACTION", &()).await.map_err(map_err)?;
+            Ok(AsyncMySqlTx {
+                conn: RefCell::new(Some(conn)),
+            })
+        }
+    }
+
+    /// A transaction on one pooled connection. Dropped without `commit`,
+    /// its connection is closed and the server rolls it back.
+    ///
+    /// One statement at a time: a statement started while another is still
+    /// running on the same transaction fails rather than waits.
+    pub struct AsyncMySqlTx {
+        // `Some` while idle; taken out while a statement runs.
+        conn: RefCell<Option<PooledConn>>,
+    }
+
+    impl std::fmt::Debug for AsyncMySqlTx {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("AsyncMySqlTx(..)")
+        }
+    }
+
+    impl AsyncMySqlTx {
+        fn take(&self) -> Result<PooledConn> {
+            self.conn.borrow_mut().take().ok_or_else(ended)
+        }
+
+        fn put(&self, conn: PooledConn) {
+            *self.conn.borrow_mut() = Some(conn);
+        }
+
+        async fn finish(self, sql: &str) -> Result<()> {
+            let mut conn = self.take()?;
+            conn.execute(sql, &()).await.map(|_| ()).map_err(map_err)
+        }
+    }
+
+    impl AsyncExecutor for AsyncMySqlTx {
+        type Dialect = MySql;
+
+        async fn query(&self, sql: &str, args: &[Value]) -> Result<Vec<Row>> {
+            let mut conn = self.take()?;
+            let out = query(&mut conn, sql, args).await;
+            self.put(conn);
+            out
+        }
+
+        async fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {
+            let mut conn = self.take()?;
+            let out = execute(&mut conn, sql, args).await;
+            self.put(conn);
+            out
+        }
+
+        async fn insert_keys(&self, sql: &str, args: &[Value], rows: usize) -> Result<Vec<Value>> {
+            let mut conn = self.take()?;
+            let out = insert_keys(&mut conn, sql, args, rows).await;
+            self.put(conn);
+            out
+        }
+    }
+
+    impl AsyncTransaction for AsyncMySqlTx {
+        async fn commit(self) -> Result<()> {
+            self.finish("COMMIT").await
+        }
+
+        async fn rollback(self) -> Result<()> {
+            self.finish("ROLLBACK").await
+        }
+    }
+
+    async fn query(conn: &mut Conn, sql: &str, args: &[Value]) -> Result<Vec<Row>> {
+        let ps = params(args);
+        let refs: Vec<&(dyn ToSql + Sync)> = ps.iter().map(|a| a as &(dyn ToSql + Sync)).collect();
+        let mut rows = conn.query(sql, &refs).await.map_err(map_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.map_err(map_err)? {
+            out.push(read_row(&row)?);
+        }
+        Ok(out)
+    }
+
+    async fn execute(conn: &mut Conn, sql: &str, args: &[Value]) -> Result<u64> {
+        let ps = params(args);
+        let refs: Vec<&(dyn ToSql + Sync)> = ps.iter().map(|a| a as &(dyn ToSql + Sync)).collect();
+        conn.execute(sql, &refs).await.map_err(map_err)
+    }
+
+    /// The blocking driver's `insert_keys`, awaited.
+    async fn insert_keys(conn: &mut Conn, sql: &str, args: &[Value], rows: usize) -> Result<Vec<Value>> {
+        let written = execute(conn, sql, args).await?;
+        if written == 0 {
+            return Ok(Vec::new());
+        }
+        let first = i64::try_from(conn.last_insert_id())
+            .map_err(|_| Error::Unsupported("a generated key above i64::MAX".into()))?;
+        if rows <= 1 {
+            return Ok(vec![Value::I64(first)]);
+        }
+        let step: i64 = conn
+            .query_scalar::<i64, _, _>("SELECT @@SESSION.auto_increment_increment", &())
+            .await
+            .map_err(map_err)?;
+        Ok((0..rows as i64).map(|i| Value::I64(first + i * step)).collect())
+    }
+}

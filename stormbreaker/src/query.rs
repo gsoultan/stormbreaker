@@ -854,7 +854,7 @@ impl<M: Model> Select<M> {
         out
     }
 
-    fn build<D: Dialect>(&self, kind: Kind, assigns: &[Assign<M>]) -> Result<(std::sync::Arc<str>, Vec<Value>)> {
+    fn build<D: Dialect>(&self, kind: Kind, assigns: &[Assign<M>]) -> Result<Stmt> {
         if self.lock.is_some() && kind == Kind::Select && !D::ROW_LOCKS {
             return Err(Error::Unsupported(format!("row locks on {}", D::NAME)));
         }
@@ -874,9 +874,89 @@ impl<M: Model> Select<M> {
         Ok((s.to_string(), a))
     }
 
+    // The statements behind each terminal, shared by the blocking ones here
+    // and the async ones in `aio`.
+
+    pub(crate) fn select_stmt<D: Dialect>(&self) -> Result<Stmt> {
+        self.build::<D>(Kind::Select, &[])
+    }
+
+    pub(crate) fn first_query(&self) -> Self {
+        Select {
+            limit: Some(1),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn count_stmt<D: Dialect>(&self) -> Result<Stmt> {
+        self.build::<D>(Kind::Count, &[])
+    }
+
+    pub(crate) fn exists_stmt<D: Dialect>(&self) -> Result<Stmt> {
+        // first() would run after_find hooks; existence needs none.
+        self.clone().limit(1).build::<D>(Kind::Select, &[])
+    }
+
+    pub(crate) fn project_stmt<D: Dialect>(&self, project: Vec<usize>) -> Result<Stmt> {
+        Select {
+            project,
+            ..self.clone()
+        }
+        .build::<D>(Kind::Select, &[])
+    }
+
+    pub(crate) fn delete_stmt<D: Dialect>(&self, all: bool) -> Result<Stmt> {
+        if !all && self.filter.is_none() {
+            return Err(Error::Unsupported(
+                "DELETE with no filter; call delete_all to delete every row".into(),
+            ));
+        }
+        if M::TABLE.soft_delete().is_some() {
+            Select {
+                deleted: Deleted::Exclude,
+                ..self.clone()
+            }
+            .build::<D>(Kind::SoftDelete, &[])
+        } else {
+            self.build::<D>(Kind::Delete, &[])
+        }
+    }
+
+    pub(crate) fn force_delete_stmt<D: Dialect>(&self) -> Result<Stmt> {
+        if self.filter.is_none() {
+            return Err(Error::Unsupported("DELETE with no filter".into()));
+        }
+        self.build::<D>(Kind::Delete, &[])
+    }
+
+    pub(crate) fn restore_stmt<D: Dialect>(&self) -> Result<Stmt> {
+        if M::TABLE.soft_delete().is_none() {
+            return Err(Error::Unsupported(format!(
+                "{} has no soft_delete column",
+                M::TABLE.name
+            )));
+        }
+        Select {
+            deleted: Deleted::Only,
+            ..self.clone()
+        }
+        .build::<D>(Kind::Restore, &[])
+    }
+
+    /// `None` when there is nothing to set.
+    pub(crate) fn update_stmt<D: Dialect>(&self, set: &[Assign<M>]) -> Result<Option<Stmt>> {
+        if self.filter.is_none() {
+            return Err(Error::Unsupported("UPDATE with no filter".into()));
+        }
+        if set.is_empty() {
+            return Ok(None);
+        }
+        self.build::<D>(Kind::Update, set).map(Some)
+    }
+
     /// Every matching row. Runs the model's `after_find` hook on each.
     pub fn all<E: Executor + ?Sized>(&self, db: &E) -> Result<Vec<M>> {
-        let (sql, args) = self.build::<E::Dialect>(Kind::Select, &[])?;
+        let (sql, args) = self.select_stmt::<E::Dialect>()?;
         let mut out = db
             .query(&sql, &args)?
             .into_iter()
@@ -890,23 +970,13 @@ impl<M: Model> Select<M> {
 
     /// The first matching row, if any. Applies `LIMIT 1`.
     pub fn first<E: Executor + ?Sized>(&self, db: &E) -> Result<Option<M>> {
-        let q = Select {
-            limit: Some(1),
-            ..self.clone()
-        };
-        Ok(q.all(db)?.into_iter().next())
+        Ok(self.first_query().all(db)?.into_iter().next())
     }
 
     /// How many rows match.
     pub fn count<E: Executor + ?Sized>(&self, db: &E) -> Result<i64> {
-        let (sql, args) = self.build::<E::Dialect>(Kind::Count, &[])?;
-        let rows = db.query(&sql, &args)?;
-        let v = rows
-            .into_iter()
-            .next()
-            .and_then(|r| r.into_iter().next())
-            .ok_or(Error::NotFound)?;
-        Ok(i64::from_value(v)?)
+        let (sql, args) = self.count_stmt::<E::Dialect>()?;
+        scalar_count(db.query(&sql, &args)?)
     }
 
     fn aggregate<E: Executor + ?Sized>(&self, db: &E, f: Agg, col: usize) -> Result<Value> {
@@ -960,11 +1030,7 @@ impl<M: Model> Select<M> {
     /// tuple: `project(db, (User::ID, User::EMAIL))` returns
     /// `Vec<(i64, String)>`. No model is built, so no hook runs.
     pub fn project<E: Executor + ?Sized, C: Columns<M>>(&self, db: &E, cols: C) -> Result<Vec<C::Out>> {
-        let q = Select {
-            project: cols.indexes(),
-            ..self.clone()
-        };
-        let (sql, args) = q.build::<E::Dialect>(Kind::Select, &[])?;
+        let (sql, args) = self.project_stmt::<E::Dialect>(cols.indexes())?;
         db.query(&sql, &args)?.into_iter().map(C::decode).collect()
     }
 
@@ -1055,85 +1121,59 @@ impl<M: Model> Select<M> {
 
     /// Whether any row matches.
     pub fn exists<E: Executor + ?Sized>(&self, db: &E) -> Result<bool> {
-        Ok(self.clone().limit(1).count_limited(db)? > 0)
-    }
-
-    fn count_limited<E: Executor + ?Sized>(&self, db: &E) -> Result<i64> {
-        // first() would run after_find hooks; existence needs none.
-        let (sql, args) = self.build::<E::Dialect>(Kind::Select, &[])?;
-        Ok(db.query(&sql, &args)?.len() as i64)
+        let (sql, args) = self.exists_stmt::<E::Dialect>()?;
+        Ok(!db.query(&sql, &args)?.is_empty())
     }
 
     /// Deletes the matching rows — on a soft-delete table, marks them
     /// deleted. Refuses a query with no filter: use [`Select::delete_all`]
     /// to say that is what you mean.
     pub fn delete<E: Executor + ?Sized>(&self, db: &E) -> Result<u64> {
-        if self.filter.is_none() {
-            return Err(Error::Unsupported(
-                "DELETE with no filter; call delete_all to delete every row".into(),
-            ));
-        }
-        self.delete_all(db)
+        let (sql, args) = self.delete_stmt::<E::Dialect>(false)?;
+        db.execute(&sql, &args)
     }
 
     /// Deletes (or, on a soft-delete table, marks deleted) the matching rows,
     /// every row if there is no filter.
     pub fn delete_all<E: Executor + ?Sized>(&self, db: &E) -> Result<u64> {
-        let kind = if M::TABLE.soft_delete().is_some() {
-            Kind::SoftDelete
-        } else {
-            Kind::Delete
-        };
-        let q = if kind == Kind::SoftDelete {
-            Select {
-                deleted: Deleted::Exclude,
-                ..self.clone()
-            }
-        } else {
-            self.clone()
-        };
-        let (sql, args) = q.build::<E::Dialect>(kind, &[])?;
+        let (sql, args) = self.delete_stmt::<E::Dialect>(true)?;
         db.execute(&sql, &args)
     }
 
     /// Removes the matching rows for good, soft-delete table or not.
     /// Refuses a query with no filter.
     pub fn force_delete<E: Executor + ?Sized>(&self, db: &E) -> Result<u64> {
-        if self.filter.is_none() {
-            return Err(Error::Unsupported("DELETE with no filter".into()));
-        }
-        let (sql, args) = self.build::<E::Dialect>(Kind::Delete, &[])?;
+        let (sql, args) = self.force_delete_stmt::<E::Dialect>()?;
         db.execute(&sql, &args)
     }
 
     /// Clears the soft-delete marker on the matching deleted rows.
     pub fn restore<E: Executor + ?Sized>(&self, db: &E) -> Result<u64> {
-        if M::TABLE.soft_delete().is_none() {
-            return Err(Error::Unsupported(format!(
-                "{} has no soft_delete column",
-                M::TABLE.name
-            )));
-        }
-        let q = Select {
-            deleted: Deleted::Only,
-            ..self.clone()
-        };
-        let (sql, args) = q.build::<E::Dialect>(Kind::Restore, &[])?;
+        let (sql, args) = self.restore_stmt::<E::Dialect>()?;
         db.execute(&sql, &args)
     }
 
     /// Sets columns on the matching rows. Refuses a query with no filter, as
     /// [`Select::delete`] does.
     pub fn update<E: Executor + ?Sized>(&self, db: &E, set: Vec<Assign<M>>) -> Result<u64> {
-        if self.filter.is_none() {
-            return Err(Error::Unsupported("UPDATE with no filter".into()));
+        match self.update_stmt::<E::Dialect>(&set)? {
+            Some((sql, args)) => db.execute(&sql, &args),
+            None => Ok(0),
         }
-        if set.is_empty() {
-            return Ok(0);
-        }
-        let (sql, args) = self.build::<E::Dialect>(Kind::Update, &set)?;
-        db.execute(&sql, &args)
     }
+}
+
+/// A statement and its arguments.
+pub(crate) type Stmt = (std::sync::Arc<str>, Vec<Value>);
+
+/// The single count a COUNT query returns.
+pub(crate) fn scalar_count(rows: Vec<crate::value::Row>) -> Result<i64> {
+    let v = rows
+        .into_iter()
+        .next()
+        .and_then(|r| r.into_iter().next())
+        .ok_or(Error::NotFound)?;
+    Ok(i64::from_value(v)?)
 }
 
 fn and(a: Option<Expr>, b: Expr) -> Expr {
