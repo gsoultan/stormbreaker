@@ -491,6 +491,12 @@ impl Dialect for Postgres {
 
 /// The generated column that stands in for a MySQL unique index's
 /// predicate.
+/// Whether MySQL needs a column's default written as an expression.
+fn mysql_needs_expression_default(ty: &str) -> bool {
+    let t = ty.to_ascii_lowercase();
+    t.ends_with("text") || t.ends_with("blob") || t == "json" || t == "geometry"
+}
+
 pub(crate) fn mysql_live_column(index: &str) -> String {
     format!("{index}_live")
 }
@@ -629,7 +635,38 @@ impl Dialect for MySql {
         }
         if let Some(d) = &c.default {
             s.push_str(" DEFAULT ");
-            s.push_str(d);
+            // MySQL takes no literal default on a TEXT, BLOB or JSON
+            // column, only an expression in parentheses (8.0.13 and
+            // later; MariaDB takes both).
+            if mysql_needs_expression_default(ty) && !d.starts_with('(') {
+                s.push('(');
+                s.push_str(d);
+                s.push(')');
+            } else {
+                s.push_str(d);
+            }
+        }
+        s
+    }
+
+    // A string default goes in as an expression: TEXT columns take no
+    // other kind, and VARCHAR ones read it back the same.
+    fn set_default(table: &str, column: &str, default: Option<&str>) -> String {
+        let mut s = String::from("ALTER TABLE ");
+        Self::quote(&mut s, table);
+        s.push_str(" ALTER COLUMN ");
+        Self::quote(&mut s, column);
+        match default {
+            Some(d) if d.starts_with('\'') => {
+                s.push_str(" SET DEFAULT (");
+                s.push_str(d);
+                s.push(')');
+            }
+            Some(d) => {
+                s.push_str(" SET DEFAULT ");
+                s.push_str(d);
+            }
+            None => s.push_str(" DROP DEFAULT"),
         }
         s
     }

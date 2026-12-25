@@ -530,6 +530,11 @@ fn mysql_default(raw: Option<String>, generated: bool, mariadb: bool) -> Option<
     if d.eq_ignore_ascii_case("null") && mariadb {
         return None;
     }
+    if generated {
+        if let Some(lit) = mysql_expression_literal(&d) {
+            return Some(lit);
+        }
+    }
     if generated || mariadb || d.parse::<f64>().is_ok() || d.starts_with('\'') {
         return Some(d);
     }
@@ -537,6 +542,35 @@ fn mysql_default(raw: Option<String>, generated: bool, mariadb: bool) -> Option<
         return Some(d);
     }
     Some(format!("'{}'", d.replace('\'', "''")))
+}
+
+/// A string literal that MySQL 8 reports from an expression default, such
+/// as `_utf8mb4\'it\\\'s\'` for `('it''s')`, as plain SQL.
+fn mysql_expression_literal(d: &str) -> Option<String> {
+    let rest = d.strip_prefix('_')?;
+    let start = rest.find("\\'")?;
+    if !rest[..start].chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let body = rest[start..].strip_prefix("\\'")?.strip_suffix("\\'")?;
+    let body = unescape(&unescape(body));
+    Some(format!("'{}'", body.replace('\'', "''")))
+}
+
+/// One level of backslash escapes undone.
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(n) = chars.next() {
+                out.push(n);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The predicate inside a live column's `IF(predicate, 1, NULL)`.
@@ -717,5 +751,20 @@ impl Introspect for MySql {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod mysql_default_tests {
+    use super::mysql_default;
+
+    #[test]
+    fn expression_literals_read_back_as_plain_sql() {
+        let d = |s: &str| mysql_default(Some(s.into()), true, false);
+        assert_eq!(d(r"_utf8mb4\'none\'").as_deref(), Some("'none'"));
+        assert_eq!(d(r"_latin1\'it\\\'s\'").as_deref(), Some("'it''s'"));
+        assert_eq!(d("1").as_deref(), Some("1"));
+        assert_eq!(d("CURRENT_TIMESTAMP").as_deref(), Some("CURRENT_TIMESTAMP"));
+        assert_eq!(mysql_default(Some("y".into()), false, false).as_deref(), Some("'y'"));
     }
 }
