@@ -10,8 +10,8 @@ use dbio_postgres::{Conn, Manager, Pool, PoolConfig, ToSql, Uuid as PgUuid};
 
 use crate::dialect::Postgres;
 use crate::error::{ConstraintKind, DecodeError, Error, Result};
-use crate::schema::ColumnType;
-use crate::value::{Row, Value};
+use crate::schema::{ColumnType, Elem};
+use crate::value::{Row, SqlType, Value};
 
 type PooledOwned = dbio_core::pool::PooledOwned<Manager>;
 
@@ -252,6 +252,7 @@ impl ToSql for Arg<'_> {
             Value::Date(_) => oid::DATE,
             Value::Json(_) => oid::JSONB,
             Value::Decimal(_) => oid::NUMERIC,
+            Value::Array(e, _) => array_oid(*e),
         }
     }
 
@@ -272,6 +273,20 @@ impl ToSql for Arg<'_> {
             Value::Date(d) => PgDate(days_since_2000(*d)).to_sql(ty, out),
             Value::Json(j) => j.to_string().to_sql(ty, out),
             Value::Decimal(d) => Numeric(d.to_string()).to_sql(ty, out),
+            Value::Array(e, items) => match e {
+                Elem::Bool => typed::<bool>(items).to_sql(ty, out),
+                Elem::SmallInt => typed::<i16>(items).to_sql(ty, out),
+                Elem::Int => typed::<i32>(items).to_sql(ty, out),
+                Elem::BigInt => typed::<i64>(items).to_sql(ty, out),
+                Elem::Real => typed::<f32>(items).to_sql(ty, out),
+                Elem::Double => typed::<f64>(items).to_sql(ty, out),
+                Elem::Text => text_array(items, out),
+                Elem::Uuid => typed::<uuid::Uuid>(items)
+                    .into_iter()
+                    .map(|u| PgUuid(*u.as_bytes()))
+                    .collect::<Vec<_>>()
+                    .to_sql(ty, out),
+            },
         }
     }
 }
@@ -292,7 +307,52 @@ fn null_oid(ty: &ColumnType) -> u32 {
         ColumnType::Date => oid::DATE,
         ColumnType::Json => oid::JSONB,
         ColumnType::Decimal => oid::NUMERIC,
+        ColumnType::Array(e) => array_oid(*e),
     }
+}
+
+fn array_oid(e: Elem) -> u32 {
+    match e {
+        Elem::Bool => oid::BOOL_ARRAY,
+        Elem::SmallInt => oid::INT2_ARRAY,
+        Elem::Int => oid::INT4_ARRAY,
+        Elem::BigInt => oid::INT8_ARRAY,
+        Elem::Real => oid::FLOAT4_ARRAY,
+        Elem::Double => oid::FLOAT8_ARRAY,
+        Elem::Text => oid::TEXT_ARRAY,
+        Elem::Uuid => oid::UUID_ARRAY,
+    }
+}
+
+/// An array's elements as `T`. `Value::Array` is built from a `Vec<T>`, so
+/// every element is already a `T`.
+fn typed<T: SqlType>(items: &[Value]) -> Vec<T> {
+    items.iter().filter_map(|v| T::from_value(v.clone()).ok()).collect()
+}
+
+/// A one-dimensional `text[]` in the binary format, written by hand: the
+/// driver sends a lone string in the text format, which an array element
+/// cannot be.
+fn text_array(items: &[Value], out: &mut Vec<u8>) -> dbio_postgres::Result<IsNull> {
+    let put = |out: &mut Vec<u8>, n: i32| out.extend_from_slice(&n.to_be_bytes());
+    put(out, 1); // dimensions
+    put(out, 0); // no NULLs
+    put(out, oid::TEXT as i32);
+    put(out, i32::try_from(items.len()).unwrap_or(i32::MAX));
+    put(out, 1); // lower bound
+    for v in items {
+        let s = match v {
+            Value::Text(s) => s.as_str(),
+            _ => "",
+        };
+        put(out, i32::try_from(s.len()).unwrap_or(i32::MAX));
+        out.extend_from_slice(s.as_bytes());
+    }
+    Ok(IsNull::No(dbio_postgres::types::Format::Binary))
+}
+
+fn array_value<T: SqlType>(e: Elem, items: Vec<T>) -> Value {
+    Value::Array(e, items.iter().map(SqlType::to_value).collect())
 }
 
 fn pg_epoch() -> chrono::NaiveDate {
@@ -356,6 +416,22 @@ fn read_row(row: &dbio_postgres::Row<'_>) -> Result<Row> {
                     rust_decimal::Decimal::from_str(&n.0)
                         .or_else(|_| rust_decimal::Decimal::from_scientific(&n.0))
                         .map_err(|e| decode(format!("numeric {} in column {i}: {e}", n.0)))?,
+                )
+            }
+            oid::BOOL_ARRAY => array_value(Elem::Bool, row.get::<Vec<bool>, _>(i).map_err(map_err)?),
+            oid::INT2_ARRAY => array_value(Elem::SmallInt, row.get::<Vec<i16>, _>(i).map_err(map_err)?),
+            oid::INT4_ARRAY => array_value(Elem::Int, row.get::<Vec<i32>, _>(i).map_err(map_err)?),
+            oid::INT8_ARRAY => array_value(Elem::BigInt, row.get::<Vec<i64>, _>(i).map_err(map_err)?),
+            oid::FLOAT4_ARRAY => array_value(Elem::Real, row.get::<Vec<f32>, _>(i).map_err(map_err)?),
+            oid::FLOAT8_ARRAY => array_value(Elem::Double, row.get::<Vec<f64>, _>(i).map_err(map_err)?),
+            oid::TEXT_ARRAY | oid::VARCHAR_ARRAY => {
+                array_value(Elem::Text, row.get::<Vec<String>, _>(i).map_err(map_err)?)
+            }
+            oid::UUID_ARRAY => {
+                let us: Vec<PgUuid> = row.get(i).map_err(map_err)?;
+                array_value(
+                    Elem::Uuid,
+                    us.into_iter().map(|u| uuid::Uuid::from_bytes(u.0)).collect(),
                 )
             }
             // Text and everything else PostgreSQL can print.

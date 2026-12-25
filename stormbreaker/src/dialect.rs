@@ -7,6 +7,7 @@
 //! carried over with the tool Rust has for it.
 
 use crate::schema::{Check, Column, ColumnType, ForeignKey, Index};
+use crate::value::Value;
 
 /// One SQL engine's spelling of the things stormbreaker emits.
 pub trait Dialect: Send + Sync + 'static {
@@ -33,6 +34,29 @@ pub trait Dialect: Send + Sync + 'static {
 
     /// What OFFSET needs before it when there is no LIMIT.
     fn no_limit(_buf: &mut String) {}
+
+    /// Whether arrays are native. Where not, they are JSON arrays and a
+    /// search binds its element as JSON does.
+    const NATIVE_ARRAYS: bool = false;
+
+    /// Appends "array column `col` (already quoted and qualified) holds the
+    /// value bound at placeholder `n`".
+    fn array_contains(buf: &mut String, col: &str, n: usize) {
+        buf.push_str("EXISTS (SELECT 1 FROM json_each(");
+        buf.push_str(col);
+        buf.push_str(") WHERE value = ");
+        Self::placeholder(buf, n);
+        buf.push(')');
+    }
+
+    /// The value an [`array_contains`](Self::array_contains) binds for
+    /// element `v`.
+    fn array_elem_arg(v: &Value) -> Value {
+        match v {
+            Value::Uuid(u) => Value::Text(u.to_string()),
+            other => other.clone(),
+        }
+    }
 
     /// The current time, as soft delete stamps it.
     fn now() -> &'static str {
@@ -368,7 +392,7 @@ pub trait Dialect: Send + Sync + 'static {
 }
 
 /// `"alias".` before a column, when there is an alias.
-fn qualify<D: Dialect + ?Sized>(buf: &mut String, qualifier: Option<&str>) {
+pub(crate) fn qualify<D: Dialect + ?Sized>(buf: &mut String, qualifier: Option<&str>) {
     if let Some(q) = qualifier {
         D::quote(buf, q);
         buf.push('.');
@@ -403,6 +427,19 @@ impl Dialect for Postgres {
         buf.push_str(&n.to_string());
     }
 
+    const NATIVE_ARRAYS: bool = true;
+
+    fn array_elem_arg(v: &Value) -> Value {
+        v.clone()
+    }
+
+    fn array_contains(buf: &mut String, col: &str, n: usize) {
+        Self::placeholder(buf, n);
+        buf.push_str(" = ANY (");
+        buf.push_str(col);
+        buf.push(')');
+    }
+
     fn type_name(ty: ColumnType, _auto: bool) -> String {
         match ty {
             ColumnType::Bool => "boolean".into(),
@@ -420,10 +457,25 @@ impl Dialect for Postgres {
             ColumnType::Date => "date".into(),
             ColumnType::Json => "jsonb".into(),
             ColumnType::Decimal => "numeric".into(),
+            ColumnType::Array(e) => format!("{}[]", Self::type_name(e.column_type(), false)),
         }
     }
 
     fn normalize_type(raw: &str, max_len: Option<i64>) -> String {
+        // An array reads back as its element's udt name with a leading `_`.
+        if let Some(elem) = raw.strip_prefix('_') {
+            let base = match elem {
+                "bool" => "boolean",
+                "int2" => "smallint",
+                "int4" => "integer",
+                "int8" => "bigint",
+                "float4" => "real",
+                "float8" => "double precision",
+                "varchar" => "character varying",
+                other => other,
+            };
+            return format!("{}[]", Self::normalize_type(base, None));
+        }
         match raw {
             "character varying" | "varchar" => match max_len {
                 Some(n) => format!("varchar({n})"),
@@ -570,6 +622,19 @@ impl Dialect for MySql {
         buf.push(')');
     }
 
+    fn array_contains(buf: &mut String, col: &str, n: usize) {
+        buf.push_str("JSON_CONTAINS(");
+        buf.push_str(col);
+        buf.push_str(", ");
+        Self::placeholder(buf, n);
+        buf.push(')');
+    }
+
+    // The element as a JSON document, so `true` is not the integer 1.
+    fn array_elem_arg(v: &Value) -> Value {
+        Value::Text(v.elem_json().to_string())
+    }
+
     fn type_name(ty: ColumnType, _auto: bool) -> String {
         match ty {
             ColumnType::Bool => "tinyint(1)".into(),
@@ -589,6 +654,8 @@ impl Dialect for MySql {
             ColumnType::Date => "date".into(),
             ColumnType::Json => "json".into(),
             ColumnType::Decimal => "decimal(65,30)".into(),
+            // A JSON array.
+            ColumnType::Array(_) => "json".into(),
         }
     }
 
@@ -826,6 +893,8 @@ impl Dialect for Sqlite {
             ColumnType::Date => "DATE TEXT".into(),
             ColumnType::Json => "JSON TEXT".into(),
             ColumnType::Decimal => "DECIMAL TEXT".into(),
+            // A JSON array, as text.
+            ColumnType::Array(_) => "JSON TEXT".into(),
         }
     }
 

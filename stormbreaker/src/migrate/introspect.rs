@@ -321,7 +321,7 @@ impl Introspect for Postgres {
             });
         }
         let cols = db.query(
-            "SELECT c.table_name::text, c.column_name::text, c.data_type::text, \
+            "SELECT c.table_name::text, c.column_name::text, CASE WHEN c.data_type = 'ARRAY' THEN c.udt_name::text ELSE c.data_type::text END, \
                         c.character_maximum_length::bigint, c.is_nullable::text, c.column_default::text, \
                         c.is_identity::text, \
                         EXISTS (SELECT 1 FROM information_schema.table_constraints tc \

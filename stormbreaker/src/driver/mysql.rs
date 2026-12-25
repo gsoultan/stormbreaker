@@ -283,6 +283,7 @@ impl ToSql for Arg<'_> {
             }
             Value::Json(j) => j.to_string().to_sql(out),
             Value::Decimal(d) => dbio_mysql::Decimal(d.to_string()).to_sql(out),
+            Value::Array(_, items) => Value::array_json(items).to_string().to_sql(out),
         }
     }
 }

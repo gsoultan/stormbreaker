@@ -95,6 +95,17 @@ impl<M, T> Col<M, T> {
     }
 }
 
+impl<M, T: crate::value::ArrayElem> Col<M, Vec<T>> {
+    /// The array holds `v`: `v = ANY (col)` on PostgreSQL, a search of the
+    /// JSON array elsewhere. Not indexed on MySQL or SQLite.
+    pub fn contains(self, v: impl Into<T>) -> Pred<M> {
+        Pred::new(Expr::Contains {
+            col: self.index,
+            arg: v.into().to_value(),
+        })
+    }
+}
+
 impl<M, T: SqlType> Col<M, T> {
     fn cmp(self, op: CmpOp, v: T) -> Pred<M> {
         Pred::new(Expr::Cmp {
@@ -235,6 +246,11 @@ enum Expr {
         col: usize,
         arg: String,
     },
+    /// An array column holds `arg`.
+    Contains {
+        col: usize,
+        arg: Value,
+    },
 }
 
 impl Expr {
@@ -272,6 +288,10 @@ impl Expr {
             }
             Expr::Match { col, .. } => {
                 6u8.hash(h);
+                col.hash(h);
+            }
+            Expr::Contains { col, .. } => {
+                7u8.hash(h);
                 col.hash(h);
             }
         }
@@ -352,6 +372,13 @@ impl Expr {
                 *n += 1;
                 D::full_text_match(buf, q, name, &format!("{}_{name}_fts", t.name), *n);
             }
+            Expr::Contains { col: c, .. } => {
+                let mut col = String::new();
+                crate::dialect::qualify::<D>(&mut col, q);
+                D::quote(&mut col, t.columns[*c].name);
+                *n += 1;
+                D::array_contains(buf, &col, *n);
+            }
         }
     }
 
@@ -367,6 +394,7 @@ impl Expr {
             Expr::And(xs) | Expr::Or(xs) => xs.iter().for_each(|x| x.bind::<D>(out)),
             Expr::Not(x) => x.bind::<D>(out),
             Expr::Match { arg, .. } => out.push(Value::Text(D::full_text_query(arg))),
+            Expr::Contains { arg, .. } => out.push(D::array_elem_arg(arg)),
         }
     }
 }
