@@ -185,9 +185,11 @@ Checked against storm `main` at `ad7b640`. storm's `runtime/shard` and `docs/API
 - [x] `import` maps each column back through the dialect's own type names, keeps index, foreign key and check names, recognises stormbreaker's soft-delete shape, and reports what it cannot carry over (unmapped types, predicates, composite keys). An imported SQLite schema compiles and migrates to a schema `verify` finds identical (`tests/cli.rs`, against a golden file); PostgreSQL and MySQL checked by hand.
 - [ ] storm's `explain`, `lint`, `watch`, `portable` and `verify -stale`. On MySQL an array column imports as JSON, since both are stored as `json`.
 
-### Phase 6 — still to come
+### Phase 6c — benchmarks
 
-- Benchmarks against sqlx, diesel and sea-orm, measured the way storm's `bench/` measures against pgx, sqlc and ent.
+- [x] `stormbreaker-bench`, its own workspace so sqlx, diesel, sea-orm and libpq stay out of every other build: storm's fixture (50,000 users, 100 orgs) and storm's three queries (get by key, 1,000-row scan, six dynamic filters), against sqlx, diesel and sea-orm on PostgreSQL. Every library must return the same rows before anything is timed; allocations are counted per query, as storm's `ALLOCS` does.
+- [x] Results in `stormbreaker-bench/RESULTS.md`: fastest with fewest allocations for a single row, level with diesel and well ahead of sqlx and sea-orm on dynamic filters, level with diesel on time for 1,000 rows.
+- [ ] One allocation per row more than diesel on scans: `Executor::query` hands rows over as `Vec<Value>`. A row-streaming `Executor` would decode straight into the model, as storm does.
 
 ## What is not ported, and why
 

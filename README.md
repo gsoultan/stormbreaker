@@ -348,6 +348,15 @@ cargo run --bin stormbreaker -- diff --url $DATABASE_URL --out migrations --name
 cargo run --bin stormbreaker -- verify --url $DATABASE_URL   # exit 1 on drift, for CI
 ```
 
+### Benchmarks
+
+`stormbreaker-bench` runs storm's benchmark fixture and queries against
+sqlx, diesel and sea-orm on PostgreSQL; see
+[its results](stormbreaker-bench/RESULTS.md). In short, on one 4-core
+machine: a row by key in 57 µs with 8 allocations (diesel 83 µs and 12,
+sqlx 170 µs and 16, sea-orm 221 µs and 115), and six dynamic filters level
+with diesel and ahead of sqlx and sea-orm.
+
 ### Cassandra and ScyllaDB
 
 `cql::CqlDb` runs the same models and typed queries against Cassandra 3+

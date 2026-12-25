@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["stormbreaker", "stormbreaker-macros", "stormbreaker-cli"]
+# Its own workspace, so the rivals it builds (and diesel's libpq) stay out of
+# every other build and CI run.
+exclude = ["stormbreaker-bench"]
 
 [workspace.package]
 version = "0.1.0"
