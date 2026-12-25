@@ -69,11 +69,11 @@ impl Raw {
     /// must select every column of the model, in declaration order. Runs
     /// `after_find` on each.
     pub fn models<M: Model, E: Executor + crate::shard::Reaches<M::Shard> + ?Sized>(&self, db: &E) -> Result<Vec<M>> {
-        let mut out = self
-            .query(db)?
-            .into_iter()
-            .map(M::from_row)
-            .collect::<Result<Vec<M>>>()?;
+        let mut out = Vec::new();
+        db.query_each(&self.to_sql::<E::Dialect>(), &self.args, &mut |vals| {
+            out.push(M::from_values(vals)?);
+            Ok(())
+        })?;
         for m in &mut out {
             m.__after_find(db)?;
         }

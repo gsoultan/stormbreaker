@@ -73,6 +73,11 @@ impl crate::Executor for MySqlDb {
         query(&mut conn, sql, args)
     }
 
+    fn query_each(&self, sql: &str, args: &[Value], f: &mut crate::RowFn<'_>) -> Result<()> {
+        let mut conn = self.pool.get().map_err(pool_err)?;
+        query_each(&mut conn, sql, args, f)
+    }
+
     fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {
         let mut conn = self.pool.get().map_err(pool_err)?;
         execute(&mut conn, sql, args)
@@ -133,6 +138,11 @@ impl crate::Executor for MySqlTx {
         query(g.as_mut().ok_or_else(ended)?, sql, args)
     }
 
+    fn query_each(&self, sql: &str, args: &[Value], f: &mut crate::RowFn<'_>) -> Result<()> {
+        let mut g = self.lock();
+        query_each(g.as_mut().ok_or_else(ended)?, sql, args, f)
+    }
+
     fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {
         let mut g = self.lock();
         execute(g.as_mut().ok_or_else(ended)?, sql, args)
@@ -179,6 +189,18 @@ fn query(conn: &mut Conn, sql: &str, args: &[Value]) -> Result<Vec<Row>> {
         out.push(read_row(&row)?);
     }
     Ok(out)
+}
+
+/// [`query`], handing each row to `f` as it arrives instead of collecting.
+fn query_each(conn: &mut Conn, sql: &str, args: &[Value], f: &mut crate::RowFn<'_>) -> Result<()> {
+    let ps = params(args);
+    let refs: Vec<&(dyn ToSql + Sync)> = ps.iter().map(|a| a as &(dyn ToSql + Sync)).collect();
+    let mut rows = conn.query(sql, &refs).map_err(map_err)?;
+    while let Some(row) = rows.next().map_err(map_err)? {
+        let n = row.columns().len();
+        f(&mut (0..n).map(|i| read_col(&row, i)))?;
+    }
+    Ok(())
 }
 
 fn execute(conn: &mut Conn, sql: &str, args: &[Value]) -> Result<u64> {
@@ -297,12 +319,15 @@ fn decode(found: String) -> Error {
 }
 
 fn read_row(row: &dbio_mysql::Row<'_>) -> Result<Row> {
-    let cols = row.columns();
-    let mut out = Vec::with_capacity(cols.len());
-    for (i, col) in cols.iter().enumerate() {
+    (0..row.columns().len()).map(|i| read_col(row, i)).collect()
+}
+
+/// Column `i` of `row`, decoded.
+fn read_col(row: &dbio_mysql::Row<'_>, i: usize) -> Result<Value> {
+    {
+        let col = &row.columns()[i];
         if row.raw(i).is_none() {
-            out.push(Value::Null(ColumnType::Text));
-            continue;
+            return Ok(Value::Null(ColumnType::Text));
         }
         let binary = col.flags() & BINARY_FLAG != 0 && col.charset() == BINARY_CHARSET;
         let v = match col.column_type() {
@@ -342,9 +367,8 @@ fn read_row(row: &dbio_mysql::Row<'_>) -> Result<Row> {
             // Strings, TEXT, ENUM, SET, TIME and anything else as text.
             _ => Value::Text(row.get(i).map_err(map_err)?),
         };
-        out.push(v);
+        Ok(v)
     }
-    Ok(out)
 }
 
 #[cfg(test)]

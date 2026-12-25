@@ -991,11 +991,11 @@ impl<M: Model> Select<M> {
     /// Every matching row. Runs the model's `after_find` hook on each.
     pub fn all<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized>(&self, db: &E) -> Result<Vec<M>> {
         let (sql, args) = self.select_stmt::<E::Dialect>()?;
-        let mut out = db
-            .query(&sql, &args)?
-            .into_iter()
-            .map(M::from_row)
-            .collect::<Result<Vec<M>>>()?;
+        let mut out = Vec::new();
+        db.query_each(&sql, &args, &mut |vals| {
+            out.push(M::from_values(vals)?);
+            Ok(())
+        })?;
         for m in &mut out {
             m.__after_find(db)?;
         }
@@ -2143,11 +2143,11 @@ impl<M: Model> Union<M> {
     /// The combined rows. Runs `after_find` on each.
     pub fn all<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized>(&self, db: &E) -> Result<Vec<M>> {
         let (sql, args) = self.build::<E::Dialect>()?;
-        let mut out = db
-            .query(&sql, &args)?
-            .into_iter()
-            .map(M::from_row)
-            .collect::<Result<Vec<M>>>()?;
+        let mut out = Vec::new();
+        db.query_each(&sql, &args, &mut |vals| {
+            out.push(M::from_values(vals)?);
+            Ok(())
+        })?;
         for m in &mut out {
             m.__after_find(db)?;
         }

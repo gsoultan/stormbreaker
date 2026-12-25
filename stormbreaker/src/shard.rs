@@ -411,6 +411,10 @@ impl<E: Executor + ?Sized> Executor for Bound<'_, E> {
         self.ex.query(sql, args)
     }
 
+    fn query_each(&self, sql: &str, args: &[Value], f: &mut crate::RowFn<'_>) -> Result<()> {
+        self.ex.query_each(sql, args, f)
+    }
+
     fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {
         self.ex.execute(sql, args)
     }
@@ -459,6 +463,10 @@ impl<T: Executor> Executor for BoundTx<T> {
 
     fn query(&self, sql: &str, args: &[Value]) -> Result<Vec<Row>> {
         self.tx.query(sql, args)
+    }
+
+    fn query_each(&self, sql: &str, args: &[Value], f: &mut crate::RowFn<'_>) -> Result<()> {
+        self.tx.query_each(sql, args, f)
     }
 
     fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {

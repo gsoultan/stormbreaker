@@ -328,6 +328,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     let mut col_defs = Vec::new();
     let mut col_consts = Vec::new();
     let mut decode = Vec::new();
+    let mut stream = Vec::new();
     let mut encode = Vec::new();
     let mut set_key = None;
     let mut index = 0usize;
@@ -385,6 +386,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
         }
         if o.skip {
             decode.push(quote! { #fident: ::core::default::Default::default() });
+            stream.push(quote! { #fident: ::core::default::Default::default() });
             continue;
         }
         if o.auto_increment && !o.primary_key {
@@ -485,6 +487,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             pub const #const_ident: ::stormbreaker::Col<#ident, #ty> = ::stormbreaker::Col::new(#index, #name);
         });
         decode.push(quote! { #fident: ::stormbreaker::model::take::<#ty>(&mut __it, #name)? });
+        stream.push(quote! { #fident: ::stormbreaker::model::take_next::<#ty>(__it, #name)? });
         encode.push(quote! { ::stormbreaker::SqlType::to_value(&self.#fident) });
         if o.auto_increment {
             set_key = Some(quote! {
@@ -605,6 +608,12 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
             fn from_row(row: ::stormbreaker::Row) -> ::stormbreaker::Result<Self> {
                 let mut __it = row.into_iter();
                 ::core::result::Result::Ok(Self { #(#decode),* })
+            }
+
+            fn from_values(
+                __it: &mut dyn ::core::iter::Iterator<Item = ::stormbreaker::Result<::stormbreaker::Value>>,
+            ) -> ::stormbreaker::Result<Self> {
+                ::core::result::Result::Ok(Self { #(#stream),* })
             }
 
             fn to_values(&self) -> ::std::vec::Vec<::stormbreaker::Value> {
