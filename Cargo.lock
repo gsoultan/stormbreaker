@@ -202,6 +202,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbio-mongo"
+version = "0.1.0"
+source = "git+https://github.com/gsoultan/dbio?rev=a42ba36d249525ac139b1229adb43029d52a7a73#a42ba36d249525ac139b1229adb43029d52a7a73"
+dependencies = [
+ "dbio-core",
+ "hmac",
+ "md-5",
+ "sha1 0.11.0",
+ "sha2 0.11.3",
+]
+
+[[package]]
 name = "dbio-mysql"
 version = "0.1.0"
 source = "git+https://github.com/gsoultan/dbio?rev=a42ba36d249525ac139b1229adb43029d52a7a73#a42ba36d249525ac139b1229adb43029d52a7a73"
@@ -933,6 +945,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "dbio-core",
+ "dbio-mongo",
  "dbio-mysql",
  "dbio-postgres",
  "dbio-redis",

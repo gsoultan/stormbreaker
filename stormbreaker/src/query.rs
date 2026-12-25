@@ -199,7 +199,7 @@ impl<M, T: SqlType> Col<M, T> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum CmpOp {
+pub(crate) enum CmpOp {
     Eq,
     Ne,
     Lt,
@@ -224,7 +224,7 @@ impl CmpOp {
 }
 
 #[derive(Debug, Clone)]
-enum Expr {
+pub(crate) enum Expr {
     Cmp {
         col: usize,
         op: CmpOp,
@@ -481,6 +481,13 @@ pub struct Assign<M> {
     _m: PhantomData<fn() -> M>,
 }
 
+impl<M> Assign<M> {
+    #[cfg_attr(not(feature = "mongo"), allow(dead_code))]
+    pub(crate) fn parts(&self) -> (usize, &Value) {
+        (self.col, &self.value)
+    }
+}
+
 /// How a locking read waits for rows another transaction holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LockWait {
@@ -500,7 +507,7 @@ struct Lock {
 
 /// Which rows of a soft-delete table a query sees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-enum Deleted {
+pub(crate) enum Deleted {
     #[default]
     Exclude,
     Include,
@@ -872,6 +879,33 @@ impl<M: Model> Select<M> {
     pub fn to_sql<D: Dialect>(&self) -> Result<(String, Vec<Value>)> {
         let (s, a) = self.build::<D>(Kind::Select, &[])?;
         Ok((s.to_string(), a))
+    }
+
+    // What another back end (MongoDB) lowers the query from.
+
+    #[cfg_attr(not(feature = "mongo"), allow(dead_code))]
+    pub(crate) fn filter_expr(&self) -> Option<&Expr> {
+        self.filter.as_ref()
+    }
+
+    #[cfg_attr(not(feature = "mongo"), allow(dead_code))]
+    pub(crate) fn order_terms(&self) -> &[(usize, bool)] {
+        &self.order
+    }
+
+    #[cfg_attr(not(feature = "mongo"), allow(dead_code))]
+    pub(crate) fn page(&self) -> (Option<u64>, Option<u64>) {
+        (self.limit, self.offset)
+    }
+
+    #[cfg_attr(not(feature = "mongo"), allow(dead_code))]
+    pub(crate) fn deleted_mode(&self) -> Deleted {
+        self.deleted
+    }
+
+    #[cfg_attr(not(feature = "mongo"), allow(dead_code))]
+    pub(crate) fn is_locking(&self) -> bool {
+        self.lock.is_some()
     }
 
     // The statements behind each terminal, shared by the blocking ones here

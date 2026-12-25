@@ -272,6 +272,29 @@ db.invalidate(["products"])?; // after the commit
 
 A store that fails costs a cache miss, never an error.
 
+### MongoDB
+
+`mongo::MongoDb` runs the same models and typed queries against MongoDB
+through dbio-mongo. There is no SQL: queries are lowered to filter
+documents, with SQL's NULL answers kept (`ne` leaves NULLs out, as SQL's
+`<>` does).
+
+```rust
+use stormbreaker::mongo::MongoDb;
+
+let db = MongoDb::connect("mongodb://localhost:27017/shop")?;
+db.migrate(&[User::TABLE])?; // a $jsonSchema validator and the indexes
+db.insert(&mut user)?;
+let adults: Vec<User> = db.all(&User::query().filter(User::AGE.ge(18)))?;
+db.transaction(|tx| tx.update(&User::query().filter(User::ID.eq(id)), vec![User::NAME.set(name)]))?;
+```
+
+The primary key is `_id` and must come from the model (a `Uuid`, say):
+MongoDB has no sequence. Unique indexes on soft-delete tables cover live
+documents only. Timestamps are kept to the millisecond. CHECK constraints,
+full-text search, `not`, joins, grouping and eager loading are refused or
+not lowered yet. Transactions need a replica set.
+
 ### Migrations
 
 ```rust
@@ -299,6 +322,7 @@ with foreign keys checked before the commit.
 | `sqlite` | yes | `driver::sqlite::SqliteDb` (bundled SQLite, no system library) |
 | `postgres` | no | `driver::postgres::PgDb` |
 | `mysql` | no | `driver::mysql::MySqlDb` (MySQL 8.0.23+ and MariaDB 10.5+) |
+| `mongo` | no | `mongo::MongoDb`: MongoDB 4.2+ as a back end |
 | `redis` | no | `qcache::RedisStore`: Redis or Valkey as the query cache's store |
 | `kinetio` | no | The async drivers: `AsyncPgDb` with `postgres`, `AsyncMySqlDb` with `mysql` (Linux, macOS, Windows) |
 | `check-sqlite` | no | `sql!` prepared against the SQLite file `STORMBREAKER_CHECK_URL` names, at compile time |

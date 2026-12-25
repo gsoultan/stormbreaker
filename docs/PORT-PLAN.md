@@ -141,9 +141,21 @@ Checked against storm `main` at `ad7b640`.
 - [x] Keys are a SHA-256 over the scope, the SQL, every argument (type-tagged: `I32(1)` and `I64(1)` differ) and each tag's generation. Entries replay every value exactly, NULL types included; a damaged entry is a miss.
 - [x] `RedisStore` on dbio-redis (feature `redis`), with a 250 ms I/O timeout unless the URL sets one; `MemoryStore` for tests and single processes.
 
+### Phase 5b — MongoDB as a back end
+
+Checked against storm `main` at `ad7b640`. storm's `DIALECTS.md` ("MongoDB is a back end, not a dialect") is the reference.
+
+- [x] `mongo::MongoDb` (feature `mongo`) on dbio-mongo's pool: typed queries (`all`, `first`, `count`, `exists`, `project`, `pluck`, `update`, `delete`, `delete_all`, `force_delete`, `restore`) and row CRUD (`insert`, `insert_many` in batches of 1000, `find`, `get`, `update_row`, `update_columns`, `delete_row`, `force_delete_row`, `restore_row`), with lifecycle hooks.
+- [x] `MongoDb::transaction(|tx| ..)`: the same methods on `MongoTx`, committed on `Ok`, aborted on an error.
+- [x] Filters lowered with SQL's NULL semantics: `ne` → `$nin: [v, null]`, `not_in` adds `$ne: null`, a comparison with NULL matches nothing, `like` → anchored regex over escaped text, `contains` matches an array element. `not` is refused (`$nor` matches NULLs).
+- [x] Soft delete stamps `$$NOW`; reads exclude, include or only see deleted documents as in SQL. Paged counts agree with SQL's.
+- [x] Types: UUIDs as binary subtype 4, decimals as Decimal128 (scale kept), timestamps as BSON datetimes (milliseconds), dates as midnight UTC, JSON as documents, arrays as arrays.
+- [x] `migrate`: a strict `$jsonSchema` validator per collection (types, NOT NULL, `max_len`), `collMod` when it exists; unique indexes partial over live documents and over documents that hold a value, as SQL's UNIQUE admits many NULLs.
+- [x] Errors: duplicate keys → `Constraint(Unique)` with the index name; validation failures → `Constraint(Check)`. Generated keys, composite keys, CHECK constraints and full-text indexes are refused with `Unsupported`.
+- [ ] Joins (`$lookup`), grouping (`$group`), eager loading, upserts and the async API.
+
 ### Phase 5 — still to come
 
-- MongoDB back end (dbio-mongo).
 - Cassandra/ScyllaDB (dbio-cassandra).
 - Sharding with the shard key in the type.
 - CLI: `stormbreaker import` (database → model source), `diff`, `verify`, `ddl`.
