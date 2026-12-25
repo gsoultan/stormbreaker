@@ -989,7 +989,7 @@ impl<M: Model> Select<M> {
     }
 
     /// Every matching row. Runs the model's `after_find` hook on each.
-    pub fn all<E: Executor + ?Sized>(&self, db: &E) -> Result<Vec<M>> {
+    pub fn all<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized>(&self, db: &E) -> Result<Vec<M>> {
         let (sql, args) = self.select_stmt::<E::Dialect>()?;
         let mut out = db
             .query(&sql, &args)?
@@ -1003,12 +1003,12 @@ impl<M: Model> Select<M> {
     }
 
     /// The first matching row, if any. Applies `LIMIT 1`.
-    pub fn first<E: Executor + ?Sized>(&self, db: &E) -> Result<Option<M>> {
+    pub fn first<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized>(&self, db: &E) -> Result<Option<M>> {
         Ok(self.first_query().all(db)?.into_iter().next())
     }
 
     /// How many rows match.
-    pub fn count<E: Executor + ?Sized>(&self, db: &E) -> Result<i64> {
+    pub fn count<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized>(&self, db: &E) -> Result<i64> {
         let (sql, args) = self.count_stmt::<E::Dialect>()?;
         scalar_count(db.query(&sql, &args)?)
     }
@@ -1025,29 +1025,49 @@ impl<M: Model> Select<M> {
 
     /// `SUM(col)` over the matching rows; `None` when no row matches. Integer
     /// columns are summed as 64-bit, then narrowed (checked) to `T`.
-    pub fn sum<E: Executor + ?Sized, T: SqlType>(&self, db: &E, col: Col<M, T>) -> Result<Option<T>> {
+    pub fn sum<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized, T: SqlType>(
+        &self,
+        db: &E,
+        col: Col<M, T>,
+    ) -> Result<Option<T>> {
         decode_opt(self.aggregate(db, Agg::Sum, col.index)?)
     }
 
     /// `AVG(col)` over the matching rows, as `f64`; `None` when no row
     /// matches.
-    pub fn avg<E: Executor + ?Sized, T>(&self, db: &E, col: Col<M, T>) -> Result<Option<f64>> {
+    pub fn avg<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized, T>(
+        &self,
+        db: &E,
+        col: Col<M, T>,
+    ) -> Result<Option<f64>> {
         decode_opt(self.aggregate(db, Agg::Avg, col.index)?)
     }
 
     /// `MIN(col)` over the matching rows; `None` when no row matches.
-    pub fn min<E: Executor + ?Sized, T: SqlType>(&self, db: &E, col: Col<M, T>) -> Result<Option<T>> {
+    pub fn min<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized, T: SqlType>(
+        &self,
+        db: &E,
+        col: Col<M, T>,
+    ) -> Result<Option<T>> {
         decode_opt(self.aggregate(db, Agg::Min, col.index)?)
     }
 
     /// `MAX(col)` over the matching rows; `None` when no row matches.
-    pub fn max<E: Executor + ?Sized, T: SqlType>(&self, db: &E, col: Col<M, T>) -> Result<Option<T>> {
+    pub fn max<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized, T: SqlType>(
+        &self,
+        db: &E,
+        col: Col<M, T>,
+    ) -> Result<Option<T>> {
         decode_opt(self.aggregate(db, Agg::Max, col.index)?)
     }
 
     /// How many matching rows hold each value of `col`, in the column's
     /// order: `GROUP BY col`.
-    pub fn count_by<E: Executor + ?Sized, T: SqlType>(&self, db: &E, col: Col<M, T>) -> Result<Vec<(T, i64)>> {
+    pub fn count_by<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized, T: SqlType>(
+        &self,
+        db: &E,
+        col: Col<M, T>,
+    ) -> Result<Vec<(T, i64)>> {
         let (sql, args) = self.build::<E::Dialect>(Kind::CountBy(col.index), &[])?;
         db.query(&sql, &args)?
             .into_iter()
@@ -1063,13 +1083,21 @@ impl<M: Model> Select<M> {
     /// Only the given columns of each matching row, decoded as a value or a
     /// tuple: `project(db, (User::ID, User::EMAIL))` returns
     /// `Vec<(i64, String)>`. No model is built, so no hook runs.
-    pub fn project<E: Executor + ?Sized, C: Columns<M>>(&self, db: &E, cols: C) -> Result<Vec<C::Out>> {
+    pub fn project<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized, C: Columns<M>>(
+        &self,
+        db: &E,
+        cols: C,
+    ) -> Result<Vec<C::Out>> {
         let (sql, args) = self.project_stmt::<E::Dialect>(cols.indexes())?;
         db.query(&sql, &args)?.into_iter().map(C::decode).collect()
     }
 
     /// One column of each matching row.
-    pub fn pluck<E: Executor + ?Sized, T: SqlType>(&self, db: &E, col: Col<M, T>) -> Result<Vec<T>> {
+    pub fn pluck<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized, T: SqlType>(
+        &self,
+        db: &E,
+        col: Col<M, T>,
+    ) -> Result<Vec<T>> {
         self.project(db, col)
     }
 
@@ -1154,7 +1182,7 @@ impl<M: Model> Select<M> {
     }
 
     /// Whether any row matches.
-    pub fn exists<E: Executor + ?Sized>(&self, db: &E) -> Result<bool> {
+    pub fn exists<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized>(&self, db: &E) -> Result<bool> {
         let (sql, args) = self.exists_stmt::<E::Dialect>()?;
         Ok(!db.query(&sql, &args)?.is_empty())
     }
@@ -1162,34 +1190,38 @@ impl<M: Model> Select<M> {
     /// Deletes the matching rows — on a soft-delete table, marks them
     /// deleted. Refuses a query with no filter: use [`Select::delete_all`]
     /// to say that is what you mean.
-    pub fn delete<E: Executor + ?Sized>(&self, db: &E) -> Result<u64> {
+    pub fn delete<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized>(&self, db: &E) -> Result<u64> {
         let (sql, args) = self.delete_stmt::<E::Dialect>(false)?;
         db.execute(&sql, &args)
     }
 
     /// Deletes (or, on a soft-delete table, marks deleted) the matching rows,
     /// every row if there is no filter.
-    pub fn delete_all<E: Executor + ?Sized>(&self, db: &E) -> Result<u64> {
+    pub fn delete_all<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized>(&self, db: &E) -> Result<u64> {
         let (sql, args) = self.delete_stmt::<E::Dialect>(true)?;
         db.execute(&sql, &args)
     }
 
     /// Removes the matching rows for good, soft-delete table or not.
     /// Refuses a query with no filter.
-    pub fn force_delete<E: Executor + ?Sized>(&self, db: &E) -> Result<u64> {
+    pub fn force_delete<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized>(&self, db: &E) -> Result<u64> {
         let (sql, args) = self.force_delete_stmt::<E::Dialect>()?;
         db.execute(&sql, &args)
     }
 
     /// Clears the soft-delete marker on the matching deleted rows.
-    pub fn restore<E: Executor + ?Sized>(&self, db: &E) -> Result<u64> {
+    pub fn restore<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized>(&self, db: &E) -> Result<u64> {
         let (sql, args) = self.restore_stmt::<E::Dialect>()?;
         db.execute(&sql, &args)
     }
 
     /// Sets columns on the matching rows. Refuses a query with no filter, as
     /// [`Select::delete`] does.
-    pub fn update<E: Executor + ?Sized>(&self, db: &E, set: Vec<Assign<M>>) -> Result<u64> {
+    pub fn update<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized>(
+        &self,
+        db: &E,
+        set: Vec<Assign<M>>,
+    ) -> Result<u64> {
         match self.update_stmt::<E::Dialect>(&set)? {
             Some((sql, args)) => db.execute(&sql, &args),
             None => Ok(0),
@@ -1254,7 +1286,12 @@ fn primary_key<M: Model>() -> Result<usize> {
 }
 
 /// Rows of `C` whose column `col` holds one of `keys`, in chunks.
-fn load_in<C: Model, E: Executor + ?Sized>(base: &Select<C>, col: usize, keys: Vec<Value>, db: &E) -> Result<Vec<C>> {
+fn load_in<C: Model, E: Executor + crate::shard::Reaches<C::Shard> + ?Sized>(
+    base: &Select<C>,
+    col: usize,
+    keys: Vec<Value>,
+    db: &E,
+) -> Result<Vec<C>> {
     let mut out = Vec::new();
     for chunk in keys.chunks(KEYS_PER_QUERY) {
         let q = Select {
@@ -1297,7 +1334,10 @@ impl<M: Model, C: Model> WithMany<M, C> {
 
     /// Every matching row of `M`, each with its rows of `C`, in the order the
     /// children query returns them.
-    pub fn all<E: Executor + ?Sized>(&self, db: &E) -> Result<Vec<(M, Vec<C>)>> {
+    pub fn all<E: Executor + crate::shard::Reaches<M::Shard> + crate::shard::Reaches<C::Shard> + ?Sized>(
+        &self,
+        db: &E,
+    ) -> Result<Vec<(M, Vec<C>)>> {
         let pk = primary_key::<M>()?;
         let parents = self.parents.all(db)?;
         let keys: Vec<Value> = parents.iter().map(|p| p.to_values().swap_remove(pk)).collect();
@@ -1331,7 +1371,10 @@ pub struct WithOne<M, P> {
 impl<M: Model, P: Model + Clone> WithOne<M, P> {
     /// Every matching row of `M`, each with the row of `P` its foreign key
     /// holds: `None` for a NULL key or a key with no row.
-    pub fn all<E: Executor + ?Sized>(&self, db: &E) -> Result<Vec<(M, Option<P>)>> {
+    pub fn all<E: Executor + crate::shard::Reaches<M::Shard> + crate::shard::Reaches<P::Shard> + ?Sized>(
+        &self,
+        db: &E,
+    ) -> Result<Vec<(M, Option<P>)>> {
         let pk = primary_key::<P>()?;
         let rows = self.children.all(db)?;
         let fks: Vec<Value> = rows.iter().map(|r| r.to_values().swap_remove(self.fk)).collect();
@@ -1629,7 +1672,10 @@ impl<M: Model, O: Model> Join<M, O> {
     }
 
     /// Every matching pair.
-    pub fn all<E: Executor + ?Sized>(&self, db: &E) -> Result<Vec<(M, O)>> {
+    pub fn all<E: Executor + crate::shard::Reaches<M::Shard> + crate::shard::Reaches<O::Shard> + ?Sized>(
+        &self,
+        db: &E,
+    ) -> Result<Vec<(M, O)>> {
         Ok(self
             .rows(db)?
             .into_iter()
@@ -1655,7 +1701,10 @@ impl<M: Model, O: Model> LeftJoin<M, O> {
     }
 
     /// Every matching row of `M`, with its row of `O` or `None`.
-    pub fn all<E: Executor + ?Sized>(&self, db: &E) -> Result<Vec<(M, Option<O>)>> {
+    pub fn all<E: Executor + crate::shard::Reaches<M::Shard> + crate::shard::Reaches<O::Shard> + ?Sized>(
+        &self,
+        db: &E,
+    ) -> Result<Vec<(M, Option<O>)>> {
         self.0.rows(db)
     }
 }
@@ -1917,27 +1966,43 @@ impl<M: Model, K: SqlType> Grouped<M, K> {
     }
 
     /// How many rows each group holds.
-    pub fn count<E: Executor + ?Sized>(&self, db: &E) -> Result<Vec<(K, i64)>> {
+    pub fn count<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized>(&self, db: &E) -> Result<Vec<(K, i64)>> {
         self.run(db, Measure::Count, |v| Ok(i64::from_value(v)?))
     }
 
     /// `SUM(col)` per group.
-    pub fn sum<E: Executor + ?Sized, T: SqlType>(&self, db: &E, col: Col<M, T>) -> Result<Vec<(K, Option<T>)>> {
+    pub fn sum<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized, T: SqlType>(
+        &self,
+        db: &E,
+        col: Col<M, T>,
+    ) -> Result<Vec<(K, Option<T>)>> {
         self.run(db, Measure::Of(Agg::Sum, col.index), decode_opt)
     }
 
     /// `AVG(col)` per group, as `f64`.
-    pub fn avg<E: Executor + ?Sized, T>(&self, db: &E, col: Col<M, T>) -> Result<Vec<(K, Option<f64>)>> {
+    pub fn avg<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized, T>(
+        &self,
+        db: &E,
+        col: Col<M, T>,
+    ) -> Result<Vec<(K, Option<f64>)>> {
         self.run(db, Measure::Of(Agg::Avg, col.index), decode_opt)
     }
 
     /// `MIN(col)` per group.
-    pub fn min<E: Executor + ?Sized, T: SqlType>(&self, db: &E, col: Col<M, T>) -> Result<Vec<(K, Option<T>)>> {
+    pub fn min<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized, T: SqlType>(
+        &self,
+        db: &E,
+        col: Col<M, T>,
+    ) -> Result<Vec<(K, Option<T>)>> {
         self.run(db, Measure::Of(Agg::Min, col.index), decode_opt)
     }
 
     /// `MAX(col)` per group.
-    pub fn max<E: Executor + ?Sized, T: SqlType>(&self, db: &E, col: Col<M, T>) -> Result<Vec<(K, Option<T>)>> {
+    pub fn max<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized, T: SqlType>(
+        &self,
+        db: &E,
+        col: Col<M, T>,
+    ) -> Result<Vec<(K, Option<T>)>> {
         self.run(db, Measure::Of(Agg::Max, col.index), decode_opt)
     }
 }
@@ -2076,7 +2141,7 @@ impl<M: Model> Union<M> {
     }
 
     /// The combined rows. Runs `after_find` on each.
-    pub fn all<E: Executor + ?Sized>(&self, db: &E) -> Result<Vec<M>> {
+    pub fn all<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized>(&self, db: &E) -> Result<Vec<M>> {
         let (sql, args) = self.build::<E::Dialect>()?;
         let mut out = db
             .query(&sql, &args)?
@@ -2090,7 +2155,7 @@ impl<M: Model> Union<M> {
     }
 
     /// How many combined rows there are.
-    pub fn count<E: Executor + ?Sized>(&self, db: &E) -> Result<i64> {
+    pub fn count<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized>(&self, db: &E) -> Result<i64> {
         let (sql, args) = self.build::<E::Dialect>()?;
         let mut wrapped = format!("SELECT COUNT(*) FROM ({sql}) AS ");
         <E::Dialect as Dialect>::quote(&mut wrapped, "uc");
@@ -2126,7 +2191,16 @@ impl<M: Model, J: Model, C: Model + Clone> WithManyThrough<M, J, C> {
 
     /// Every matching row of `M`, each with its linked rows of `C`, in the
     /// order the children query returns them.
-    pub fn all<E: Executor + ?Sized>(&self, db: &E) -> Result<Vec<(M, Vec<C>)>> {
+    pub fn all<
+        E: Executor
+            + crate::shard::Reaches<M::Shard>
+            + crate::shard::Reaches<J::Shard>
+            + crate::shard::Reaches<C::Shard>
+            + ?Sized,
+    >(
+        &self,
+        db: &E,
+    ) -> Result<Vec<(M, Vec<C>)>> {
         let pk = primary_key::<M>()?;
         let parents = self.parents.all(db)?;
         let mut slot = std::collections::HashMap::new();

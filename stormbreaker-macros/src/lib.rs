@@ -27,7 +27,7 @@ mod check;
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
-use quote::{format_ident, quote};
+use quote::{format_ident, quote, quote_spanned};
 use syn::{parse_macro_input, spanned::Spanned, Data, DeriveInput, Error, Fields, LitInt, LitStr};
 
 /// A raw SQL statement with its values bound: `sql!("... {} ...", value)`.
@@ -158,6 +158,7 @@ struct FieldOpts {
     fulltext: bool,
     references: Option<(String, String)>,
     on_delete: Option<String>,
+    shard_key: bool,
 }
 
 struct ForeignKeyOpts {
@@ -334,6 +335,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     let mut column_names: Vec<String> = Vec::new();
     let mut soft_delete_count = 0;
     let mut checks = Vec::new();
+    let mut shard_key: Option<(syn::Ident, String, Span)> = None;
 
     for f in fields {
         let fident = f.ident.as_ref().expect("named field");
@@ -362,6 +364,8 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                     o.renamed_from = Some(m.value()?.parse::<LitStr>()?.value());
                 } else if p.is_ident("soft_delete") {
                     o.soft_delete = true;
+                } else if p.is_ident("shard_key") {
+                    o.shard_key = true;
                 } else if p.is_ident("fulltext") {
                     o.fulltext = true;
                 } else if p.is_ident("references") {
@@ -373,7 +377,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 } else {
                     return Err(m.error(
                         "expected column, primary_key, auto_increment, unique, index, skip, max_len, default, \
-                         renamed_from, soft_delete, fulltext, references or on_delete",
+                         renamed_from, soft_delete, shard_key, fulltext, references or on_delete",
                     ));
                 }
                 Ok(())
@@ -408,6 +412,18 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 ref_columns: vec![rc.clone()],
                 on_delete: o.on_delete.clone().unwrap_or_else(|| "NO ACTION".into()),
             });
+        }
+        if o.shard_key {
+            if shard_key.is_some() {
+                return Err(Error::new(fident.span(), "one shard_key field per model"));
+            }
+            if o.soft_delete {
+                return Err(Error::new(
+                    fident.span(),
+                    "a shard_key cannot be the soft_delete column",
+                ));
+            }
+            shard_key = Some((fident.clone(), name.clone(), fident.span()));
         }
         if o.soft_delete {
             soft_delete_count += 1;
@@ -558,6 +574,20 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     } else {
         quote! {}
     };
+    let (placement, shard_impl) = match &shard_key {
+        Some((field, column, span)) => (
+            quote! { ::stormbreaker::shard::Sharded },
+            quote_spanned! {*span=>
+                impl ::stormbreaker::shard::ShardKeyed for #ident {
+                    const SHARD_COLUMN: &'static str = #column;
+                    fn shard_key(&self) -> ::stormbreaker::shard::Key {
+                        ::stormbreaker::shard::IntoKey::shard_key(&self.#field)
+                    }
+                }
+            },
+        ),
+        None => (quote! { ::stormbreaker::shard::Unsharded }, quote! {}),
+    };
     let set_key = set_key.unwrap_or_else(|| quote! { let _ = value; ::core::result::Result::Ok(()) });
 
     Ok(quote! {
@@ -569,6 +599,8 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 foreign_keys: &[#(#fk_defs),*],
                 checks: &[#(#check_defs),*],
             };
+
+            type Shard = #placement;
 
             fn from_row(row: ::stormbreaker::Row) -> ::stormbreaker::Result<Self> {
                 let mut __it = row.into_iter();
@@ -587,6 +619,8 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
         }
 
         #(#checks)*
+
+        #shard_impl
 
         impl #ident {
             #(#col_consts)*

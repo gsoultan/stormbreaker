@@ -295,6 +295,68 @@ documents only. Timestamps are kept to the millisecond. CHECK constraints,
 full-text search, `not`, joins, grouping and eager loading are refused or
 not lowered yet. Transactions need a replica set.
 
+### Sharding
+
+Mark the column that decides which database a row lives in, and the
+model's queries stop compiling against a plain pool:
+
+```rust
+#[derive(Model)]
+struct Order {
+    #[storm(primary_key)]
+    id: Uuid,
+    #[storm(shard_key)]
+    tenant_id: Uuid,
+    total: i64,
+}
+
+let shards = Set::new(Jump(4), vec![db0, db1, db2, db3])?;
+let db = shards.for_key(&Key::from(tenant_id))?; // or shards.for_row(&order)?
+let open = Order::query().filter(Order::TOTAL.gt(0)).all(&db)?;
+// Order::query().all(&db0) does not compile: a pool is not a shard.
+shards.transaction(&Key::from(tenant_id), |tx| order.insert(tx))?; // one shard
+```
+
+`Jump` (consistent hash), `Modulo` and `Table` (an explicit tenant lookup)
+place keys exactly as storm does, so a tenant lands on the same shard from
+Go and Rust. There is no fan-out and no cross-shard transaction:
+`Set::each` hands you each shard, and combining is yours.
+
+### The `stormbreaker` command
+
+`import` reads a database and writes `#[derive(Model)]` source, reporting
+anything a model cannot state:
+
+```text
+cargo install --path stormbreaker-cli
+stormbreaker import --url postgres://app@localhost/shop --out src/models.rs
+```
+
+`ddl`, `diff`, `verify` and `migrate` need your models, so, as with storm's
+generated command, they run from a binary in your project:
+
+```rust
+// src/bin/stormbreaker.rs
+fn main() -> std::process::ExitCode {
+    stormbreaker::cli::main(&[User::TABLE, Order::TABLE])
+}
+```
+
+```text
+cargo run --bin stormbreaker -- ddl --dialect mysql
+cargo run --bin stormbreaker -- diff --url $DATABASE_URL --out migrations --name add_status
+cargo run --bin stormbreaker -- verify --url $DATABASE_URL   # exit 1 on drift, for CI
+```
+
+### Benchmarks
+
+`stormbreaker-bench` runs storm's benchmark fixture and queries against
+sqlx, diesel and sea-orm on PostgreSQL; see
+[its results](stormbreaker-bench/RESULTS.md). In short, on one 4-core
+machine: a row by key in 57 µs with 8 allocations (diesel 83 µs and 12,
+sqlx 170 µs and 16, sea-orm 221 µs and 115), and six dynamic filters level
+with diesel and ahead of sqlx and sea-orm.
+
 ### Cassandra and ScyllaDB
 
 `cql::CqlDb` runs the same models and typed queries against Cassandra 3+

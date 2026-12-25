@@ -24,6 +24,9 @@ pub enum Error {
     Destructive(crate::migrate::DestructiveError),
     /// The request cannot be expressed on this dialect.
     Unsupported(String),
+    /// A shard key resolved to no shard: a key missing from a lookup
+    /// table, or a locator built for another shard count.
+    NoShard(String),
 }
 
 impl fmt::Display for Error {
@@ -35,6 +38,7 @@ impl fmt::Display for Error {
             Error::NotFound => f.write_str("stormbreaker: no rows"),
             Error::Destructive(e) => write!(f, "{e}"),
             Error::Unsupported(s) => write!(f, "stormbreaker: unsupported: {s}"),
+            Error::NoShard(s) => write!(f, "stormbreaker/shard: no shard for this key: {s}"),
         }
     }
 }

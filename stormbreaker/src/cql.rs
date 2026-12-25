@@ -47,6 +47,10 @@
 //!   there are no transactions.
 //! - Soft delete stamps the server's clock, `toTimestamp(now())`.
 //!
+//! Only unsharded models run here: a model with a `#[storm(shard_key)]`
+//! field is a compile error, since Cassandra spreads data across nodes
+//! itself, and a [`Set`](crate::shard::Set) routes SQL executors only.
+//!
 //! Joins, grouping, unions, eager loading, upserts, row locks, `copy_from`
 //! and the async API are not lowered yet. Lifecycle hooks run with an
 //! executor that refuses SQL statements.
@@ -63,6 +67,7 @@ use crate::error::{ConstraintError, ConstraintKind, DecodeError, Error, Result};
 use crate::model::Model;
 use crate::query::{Assign, CmpOp, Columns, Deleted, Expr, Select};
 use crate::schema::{ColumnDef, ColumnType, Elem, TableDef};
+use crate::shard::Unsharded;
 use crate::value::{Row, SqlType, Value};
 
 /// How often a conditional write is tried again on a row that keeps
@@ -817,7 +822,7 @@ impl CqlDb {
     }
 
     /// The rows a query matches, every column, in no order.
-    fn matching<M: Model>(&self, q: &Select<M>, mode: Deleted) -> Result<Vec<Row>> {
+    fn matching<M: Model<Shard = Unsharded>>(&self, q: &Select<M>, mode: Deleted) -> Result<Vec<Row>> {
         let t = M::TABLE;
         let ki = key_of(t)?;
         if q.is_locking() {
@@ -834,7 +839,7 @@ impl CqlDb {
     }
 
     /// The rows a query returns: filtered, ordered and paged.
-    fn rows<M: Model>(&self, q: &Select<M>) -> Result<Vec<Row>> {
+    fn rows<M: Model<Shard = Unsharded>>(&self, q: &Select<M>) -> Result<Vec<Row>> {
         let mut rows = self.matching(q, q.deleted_mode())?;
         order_rows(&mut rows, q.order_terms());
         let (limit, offset) = q.page();
@@ -967,7 +972,7 @@ impl CqlDb {
         Ok(n)
     }
 
-    fn update_where<M: Model>(&self, q: &Select<M>, set: &[Assign<M>]) -> Result<u64> {
+    fn update_where<M: Model<Shard = Unsharded>>(&self, q: &Select<M>, set: &[Assign<M>]) -> Result<u64> {
         let t = M::TABLE;
         let filter = q
             .filter_expr()
@@ -995,7 +1000,7 @@ impl CqlDb {
         )
     }
 
-    fn delete_where<M: Model>(&self, q: &Select<M>, all: bool, force: bool) -> Result<u64> {
+    fn delete_where<M: Model<Shard = Unsharded>>(&self, q: &Select<M>, all: bool, force: bool) -> Result<u64> {
         let t = M::TABLE;
         let filter = q.filter_expr();
         if filter.is_none() && !all {
@@ -1043,7 +1048,7 @@ impl CqlDb {
     // Typed queries.
 
     /// Every matching row, as models: [`Select::all`].
-    pub fn all<M: Model>(&self, q: &Select<M>) -> Result<Vec<M>> {
+    pub fn all<M: Model<Shard = Unsharded>>(&self, q: &Select<M>) -> Result<Vec<M>> {
         let h = hooks();
         self.rows(q)?
             .into_iter()
@@ -1056,22 +1061,22 @@ impl CqlDb {
     }
 
     /// The first matching row: [`Select::first`].
-    pub fn first<M: Model>(&self, q: &Select<M>) -> Result<Option<M>> {
+    pub fn first<M: Model<Shard = Unsharded>>(&self, q: &Select<M>) -> Result<Option<M>> {
         Ok(self.all(&q.first_query())?.into_iter().next())
     }
 
     /// How many rows match: [`Select::count`].
-    pub fn count<M: Model>(&self, q: &Select<M>) -> Result<i64> {
+    pub fn count<M: Model<Shard = Unsharded>>(&self, q: &Select<M>) -> Result<i64> {
         Ok(self.rows(q)?.len() as i64)
     }
 
     /// Whether any row matches: [`Select::exists`].
-    pub fn exists<M: Model>(&self, q: &Select<M>) -> Result<bool> {
+    pub fn exists<M: Model<Shard = Unsharded>>(&self, q: &Select<M>) -> Result<bool> {
         Ok(!self.rows(&q.first_query())?.is_empty())
     }
 
     /// Only the given columns of each match: [`Select::project`].
-    pub fn project<M: Model, C: Columns<M>>(&self, q: &Select<M>, cols: C) -> Result<Vec<C::Out>> {
+    pub fn project<M: Model<Shard = Unsharded>, C: Columns<M>>(&self, q: &Select<M>, cols: C) -> Result<Vec<C::Out>> {
         let idx = cols.indexes();
         self.rows(q)?
             .into_iter()
@@ -1080,34 +1085,38 @@ impl CqlDb {
     }
 
     /// One column of each match: [`Select::pluck`].
-    pub fn pluck<M: Model, T: SqlType>(&self, q: &Select<M>, col: crate::Col<M, T>) -> Result<Vec<T>> {
+    pub fn pluck<M: Model<Shard = Unsharded>, T: SqlType>(
+        &self,
+        q: &Select<M>,
+        col: crate::Col<M, T>,
+    ) -> Result<Vec<T>> {
         self.project(q, col)
     }
 
     /// Sets columns on the matching rows: [`Select::update`]. Returns how
     /// many were written.
-    pub fn update<M: Model>(&self, q: &Select<M>, set: Vec<Assign<M>>) -> Result<u64> {
+    pub fn update<M: Model<Shard = Unsharded>>(&self, q: &Select<M>, set: Vec<Assign<M>>) -> Result<u64> {
         self.update_where(q, &set)
     }
 
     /// Deletes the matching rows, or marks them deleted: [`Select::delete`].
     /// Refuses a query with no filter.
-    pub fn delete<M: Model>(&self, q: &Select<M>) -> Result<u64> {
+    pub fn delete<M: Model<Shard = Unsharded>>(&self, q: &Select<M>) -> Result<u64> {
         self.delete_where(q, false, false)
     }
 
     /// [`Select::delete_all`].
-    pub fn delete_all<M: Model>(&self, q: &Select<M>) -> Result<u64> {
+    pub fn delete_all<M: Model<Shard = Unsharded>>(&self, q: &Select<M>) -> Result<u64> {
         self.delete_where(q, true, false)
     }
 
     /// [`Select::force_delete`].
-    pub fn force_delete<M: Model>(&self, q: &Select<M>) -> Result<u64> {
+    pub fn force_delete<M: Model<Shard = Unsharded>>(&self, q: &Select<M>) -> Result<u64> {
         self.delete_where(q, false, true)
     }
 
     /// [`Select::restore`].
-    pub fn restore<M: Model>(&self, q: &Select<M>) -> Result<u64> {
+    pub fn restore<M: Model<Shard = Unsharded>>(&self, q: &Select<M>) -> Result<u64> {
         let filter = q.filter_expr();
         let deleted = deleted_expr(M::TABLE, Deleted::Only);
         let rows = self.matching(q, Deleted::Only)?;
@@ -1118,12 +1127,12 @@ impl CqlDb {
     // Rows by key.
 
     /// Inserts the row, `IF NOT EXISTS`: [`Crud::insert`](crate::Crud::insert).
-    pub fn insert<M: Model>(&self, m: &mut M) -> Result<()> {
+    pub fn insert<M: Model<Shard = Unsharded>>(&self, m: &mut M) -> Result<()> {
         self.insert_many(std::slice::from_mut(m))
     }
 
     /// Inserts rows, one lightweight transaction each.
-    pub fn insert_many<M: Model>(&self, rows: &mut [M]) -> Result<()> {
+    pub fn insert_many<M: Model<Shard = Unsharded>>(&self, rows: &mut [M]) -> Result<()> {
         let t = M::TABLE;
         let ki = key_of(t)?;
         let us = uniques(t)?;
@@ -1177,7 +1186,7 @@ impl CqlDb {
         Ok(())
     }
 
-    fn find_value<M: Model>(&self, key: &Value) -> Result<Option<M>> {
+    fn find_value<M: Model<Shard = Unsharded>>(&self, key: &Value) -> Result<Option<M>> {
         let t = M::TABLE;
         let ki = key_of(t)?;
         let row = self.by_key(t, ki, key)?.filter(|r| is_live(t, r));
@@ -1189,16 +1198,16 @@ impl CqlDb {
     }
 
     /// The live row with this key: [`Crud::find`](crate::Crud::find).
-    pub fn find<M: Model, K: SqlType>(&self, key: K) -> Result<Option<M>> {
+    pub fn find<M: Model<Shard = Unsharded>, K: SqlType>(&self, key: K) -> Result<Option<M>> {
         self.find_value(&key.to_value())
     }
 
     /// The live row with this key, or [`Error::NotFound`].
-    pub fn get<M: Model, K: SqlType>(&self, key: K) -> Result<M> {
+    pub fn get<M: Model<Shard = Unsharded>, K: SqlType>(&self, key: K) -> Result<M> {
         self.find(key)?.ok_or(Error::NotFound)
     }
 
-    fn update_by_key<M: Model>(&self, m: &mut M, cols: Option<&[usize]>) -> Result<u64> {
+    fn update_by_key<M: Model<Shard = Unsharded>>(&self, m: &mut M, cols: Option<&[usize]>) -> Result<u64> {
         let t = M::TABLE;
         let ki = key_of(t)?;
         let h = hooks();
@@ -1232,18 +1241,18 @@ impl CqlDb {
 
     /// Writes every column of the row with this key:
     /// [`Crud::update`](crate::Crud::update).
-    pub fn update_row<M: Model>(&self, m: &mut M) -> Result<u64> {
+    pub fn update_row<M: Model<Shard = Unsharded>>(&self, m: &mut M) -> Result<u64> {
         self.update_by_key(m, None)
     }
 
     /// Writes only the named columns:
     /// [`Crud::update_columns`](crate::Crud::update_columns).
-    pub fn update_columns<M: Model>(&self, m: &mut M, cols: &[crate::AnyCol<M>]) -> Result<u64> {
+    pub fn update_columns<M: Model<Shard = Unsharded>>(&self, m: &mut M, cols: &[crate::AnyCol<M>]) -> Result<u64> {
         let idx: Vec<usize> = cols.iter().map(|c| c.index).collect();
         self.update_by_key(m, Some(&idx))
     }
 
-    fn delete_by_key<M: Model>(&self, m: &M, force: bool) -> Result<u64> {
+    fn delete_by_key<M: Model<Shard = Unsharded>>(&self, m: &M, force: bool) -> Result<u64> {
         let t = M::TABLE;
         let ki = key_of(t)?;
         let h = hooks();
@@ -1266,17 +1275,17 @@ impl CqlDb {
     }
 
     /// Deletes the row, or marks it deleted: [`Crud::delete`](crate::Crud::delete).
-    pub fn delete_row<M: Model>(&self, m: &M) -> Result<u64> {
+    pub fn delete_row<M: Model<Shard = Unsharded>>(&self, m: &M) -> Result<u64> {
         self.delete_by_key(m, false)
     }
 
     /// Removes the row for good.
-    pub fn force_delete_row<M: Model>(&self, m: &M) -> Result<u64> {
+    pub fn force_delete_row<M: Model<Shard = Unsharded>>(&self, m: &M) -> Result<u64> {
         self.delete_by_key(m, true)
     }
 
     /// Clears the row's soft-delete marker.
-    pub fn restore_row<M: Model>(&self, m: &M) -> Result<u64> {
+    pub fn restore_row<M: Model<Shard = Unsharded>>(&self, m: &M) -> Result<u64> {
         let t = M::TABLE;
         let ki = key_of(t)?;
         let key = m.to_values().swap_remove(ki);

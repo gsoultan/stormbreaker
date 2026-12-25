@@ -16,6 +16,12 @@ pub trait Model: Sized + Send + Sync + 'static {
     /// The table, built by the compiler in a const context.
     const TABLE: &'static TableDef;
 
+    /// Where the rows live: [`Unsharded`](crate::shard::Unsharded), or
+    /// [`Sharded`](crate::shard::Sharded) for a model with a
+    /// `#[storm(shard_key)]` field, whose queries then need a
+    /// [`Bound`](crate::shard::Bound) executor.
+    type Shard: crate::shard::Placement;
+
     /// Decodes a row selected with every column, in declaration order.
     fn from_row(row: Row) -> Result<Self>;
 
@@ -421,7 +427,7 @@ impl<M: Model> Tracked<M> {
     /// the update hooks; a column a `before_update` hook changes is saved
     /// too. Returns the number of rows changed: zero when nothing was dirty
     /// or no row had the key.
-    pub fn save<E: Executor + ?Sized>(&mut self, db: &E) -> Result<u64> {
+    pub fn save<E: Executor + crate::shard::Reaches<M::Shard> + ?Sized>(&mut self, db: &E) -> Result<u64> {
         if !self.is_dirty() {
             return Ok(0);
         }
@@ -543,45 +549,56 @@ impl<M: Model> OnConflict<M> {
 /// [`Model`].
 pub trait Crud: Model {
     /// Inserts the row. A database-generated key is written back.
-    fn insert<E: Executor + ?Sized>(&mut self, db: &E) -> Result<()>;
+    fn insert<E: Executor + crate::shard::Reaches<Self::Shard> + ?Sized>(&mut self, db: &E) -> Result<()>;
 
     /// Inserts rows in as few statements as the engine's parameter limit
     /// allows, writing generated keys back in order.
-    fn insert_many<E: Executor + ?Sized>(rows: &mut [Self], db: &E) -> Result<()>;
+    fn insert_many<E: Executor + crate::shard::Reaches<Self::Shard> + ?Sized>(rows: &mut [Self], db: &E) -> Result<()>;
 
     /// Bulk-loads rows through [`Executor::copy_from`]: binary `COPY` on
     /// PostgreSQL, multi-row INSERTs elsewhere. Built for volume, so no
     /// lifecycle hook runs and generated keys are not read back; use
     /// [`Crud::insert_many`] when you need either.
-    fn copy_from<E: Executor + ?Sized>(rows: &[Self], db: &E) -> Result<u64>;
+    fn copy_from<E: Executor + crate::shard::Reaches<Self::Shard> + ?Sized>(rows: &[Self], db: &E) -> Result<u64>;
 
     /// Inserts the row, or on a conflict does what `on` says. Returns
     /// whether a row was written: `false` means a do-nothing conflict.
-    fn upsert<E: Executor + ?Sized>(&mut self, db: &E, on: OnConflict<Self>) -> Result<bool>;
+    fn upsert<E: Executor + crate::shard::Reaches<Self::Shard> + ?Sized>(
+        &mut self,
+        db: &E,
+        on: OnConflict<Self>,
+    ) -> Result<bool>;
 
     /// Updates every non-key column of the row with this key. Returns the
     /// number of rows changed: zero means no row had the key.
-    fn update<E: Executor + ?Sized>(&mut self, db: &E) -> Result<u64>;
+    fn update<E: Executor + crate::shard::Reaches<Self::Shard> + ?Sized>(&mut self, db: &E) -> Result<u64>;
 
     /// Updates only the named columns of the row with this key: a partial
     /// update. The key itself is never set. Runs the update hooks.
-    fn update_columns<E: Executor + ?Sized>(&mut self, db: &E, cols: &[AnyCol<Self>]) -> Result<u64>;
+    fn update_columns<E: Executor + crate::shard::Reaches<Self::Shard> + ?Sized>(
+        &mut self,
+        db: &E,
+        cols: &[AnyCol<Self>],
+    ) -> Result<u64>;
 
     /// Deletes the row with this key — on a soft-delete table, marks it
     /// deleted.
-    fn delete<E: Executor + ?Sized>(&self, db: &E) -> Result<u64>;
+    fn delete<E: Executor + crate::shard::Reaches<Self::Shard> + ?Sized>(&self, db: &E) -> Result<u64>;
 
     /// Removes the row for good, soft-delete table or not.
-    fn force_delete<E: Executor + ?Sized>(&self, db: &E) -> Result<u64>;
+    fn force_delete<E: Executor + crate::shard::Reaches<Self::Shard> + ?Sized>(&self, db: &E) -> Result<u64>;
 
     /// Clears the soft-delete marker of the row with this key.
-    fn restore<E: Executor + ?Sized>(&self, db: &E) -> Result<u64>;
+    fn restore<E: Executor + crate::shard::Reaches<Self::Shard> + ?Sized>(&self, db: &E) -> Result<u64>;
 
     /// Finds the row with this key. A soft-deleted row is not found.
-    fn find<E: Executor + ?Sized, K: SqlType>(db: &E, key: K) -> Result<Option<Self>>;
+    fn find<E: Executor + crate::shard::Reaches<Self::Shard> + ?Sized, K: SqlType>(
+        db: &E,
+        key: K,
+    ) -> Result<Option<Self>>;
 
     /// Finds the row with this key, or returns [`Error::NotFound`].
-    fn get<E: Executor + ?Sized, K: SqlType>(db: &E, key: K) -> Result<Self> {
+    fn get<E: Executor + crate::shard::Reaches<Self::Shard> + ?Sized, K: SqlType>(db: &E, key: K) -> Result<Self> {
         Self::find(db, key)?.ok_or(Error::NotFound)
     }
 }
@@ -608,7 +625,7 @@ fn by_key<M: Model, D: Dialect>(head: &str, kname: &str, soft: Option<bool>) -> 
 }
 
 impl<M: Model> Crud for M {
-    fn insert<E: Executor + ?Sized>(&mut self, db: &E) -> Result<()> {
+    fn insert<E: Executor + crate::shard::Reaches<Self::Shard> + ?Sized>(&mut self, db: &E) -> Result<()> {
         let auto = has_generated_key::<M>();
         self.__before_create(db)?;
         let sql = insert_sql::<M, E::Dialect>(1);
@@ -622,7 +639,7 @@ impl<M: Model> Crud for M {
         self.__after_create(db)
     }
 
-    fn insert_many<E: Executor + ?Sized>(rows: &mut [Self], db: &E) -> Result<()> {
+    fn insert_many<E: Executor + crate::shard::Reaches<Self::Shard> + ?Sized>(rows: &mut [Self], db: &E) -> Result<()> {
         let auto = has_generated_key::<M>();
         for r in rows.iter_mut() {
             r.__before_create(db)?;
@@ -643,7 +660,11 @@ impl<M: Model> Crud for M {
         Ok(())
     }
 
-    fn upsert<E: Executor + ?Sized>(&mut self, db: &E, on: OnConflict<Self>) -> Result<bool> {
+    fn upsert<E: Executor + crate::shard::Reaches<Self::Shard> + ?Sized>(
+        &mut self,
+        db: &E,
+        on: OnConflict<Self>,
+    ) -> Result<bool> {
         let auto = has_generated_key::<M>();
         let sql = upsert_sql::<M, E::Dialect>(&on)?;
         self.__before_create(db)?;
@@ -666,7 +687,7 @@ impl<M: Model> Crud for M {
         Ok(written)
     }
 
-    fn copy_from<E: Executor + ?Sized>(rows: &[Self], db: &E) -> Result<u64> {
+    fn copy_from<E: Executor + crate::shard::Reaches<Self::Shard> + ?Sized>(rows: &[Self], db: &E) -> Result<u64> {
         let columns: Vec<&str> = M::TABLE
             .columns
             .iter()
@@ -677,7 +698,7 @@ impl<M: Model> Crud for M {
         db.copy_from(M::TABLE.name, &columns, &values)
     }
 
-    fn update<E: Executor + ?Sized>(&mut self, db: &E) -> Result<u64> {
+    fn update<E: Executor + crate::shard::Reaches<Self::Shard> + ?Sized>(&mut self, db: &E) -> Result<u64> {
         let all = update_indexes::<M>(None)?;
         self.__before_update(db)?;
         let n = update_columns(self, db, &all)?;
@@ -685,7 +706,11 @@ impl<M: Model> Crud for M {
         Ok(n)
     }
 
-    fn update_columns<E: Executor + ?Sized>(&mut self, db: &E, cols: &[AnyCol<Self>]) -> Result<u64> {
+    fn update_columns<E: Executor + crate::shard::Reaches<Self::Shard> + ?Sized>(
+        &mut self,
+        db: &E,
+        cols: &[AnyCol<Self>],
+    ) -> Result<u64> {
         let idx = update_indexes(Some(cols))?;
         self.__before_update(db)?;
         let n = update_columns(self, db, &idx)?;
@@ -693,7 +718,7 @@ impl<M: Model> Crud for M {
         Ok(n)
     }
 
-    fn delete<E: Executor + ?Sized>(&self, db: &E) -> Result<u64> {
+    fn delete<E: Executor + crate::shard::Reaches<Self::Shard> + ?Sized>(&self, db: &E) -> Result<u64> {
         if M::TABLE.soft_delete().is_none() {
             return self.force_delete(db);
         }
@@ -704,7 +729,7 @@ impl<M: Model> Crud for M {
         Ok(n)
     }
 
-    fn force_delete<E: Executor + ?Sized>(&self, db: &E) -> Result<u64> {
+    fn force_delete<E: Executor + crate::shard::Reaches<Self::Shard> + ?Sized>(&self, db: &E) -> Result<u64> {
         let (sql, args) = by_key_stmt::<M, E::Dialect>(self, ByKey::Delete)?;
         self.__before_delete(db)?;
         let n = db.execute(&sql, &args)?;
@@ -712,12 +737,15 @@ impl<M: Model> Crud for M {
         Ok(n)
     }
 
-    fn restore<E: Executor + ?Sized>(&self, db: &E) -> Result<u64> {
+    fn restore<E: Executor + crate::shard::Reaches<Self::Shard> + ?Sized>(&self, db: &E) -> Result<u64> {
         let (sql, args) = by_key_stmt::<M, E::Dialect>(self, ByKey::Restore)?;
         db.execute(&sql, &args)
     }
 
-    fn find<E: Executor + ?Sized, K: SqlType>(db: &E, key: K) -> Result<Option<Self>> {
+    fn find<E: Executor + crate::shard::Reaches<Self::Shard> + ?Sized, K: SqlType>(
+        db: &E,
+        key: K,
+    ) -> Result<Option<Self>> {
         let sql = find_sql::<M, E::Dialect>()?;
         let rows = db.query(&sql, &[key.to_value()])?;
         let mut found = rows.into_iter().next().map(M::from_row).transpose()?;

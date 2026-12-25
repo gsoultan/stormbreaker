@@ -1,0 +1,25 @@
+[workspace]
+
+[package]
+name = "stormbreaker-bench"
+description = "stormbreaker measured against sqlx, diesel and sea-orm on PostgreSQL."
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+
+[dependencies]
+
+[dev-dependencies]
+stormbreaker = { path = "../stormbreaker", default-features = false, features = ["postgres"] }
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "uuid", "chrono", "macros"] }
+sea-orm = { version = "1.1", default-features = false, features = ["sqlx-postgres", "runtime-tokio", "with-uuid", "with-chrono", "macros"] }
+diesel = { version = "2.2", default-features = false, features = ["postgres", "uuid", "chrono"] }
+tokio = { version = "1", features = ["rt", "macros"] }
+uuid = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+
+[[bench]]
+name = "rivals"
+harness = false
