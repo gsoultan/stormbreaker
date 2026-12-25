@@ -323,6 +323,7 @@ impl rusqlite::ToSql for Arg<'_> {
             Value::Date(d) => V::Text(d.format("%Y-%m-%d").to_string()),
             Value::Json(j) => V::Text(j.to_string()),
             Value::Decimal(d) => V::Text(d.to_string()),
+            Value::Array(_, items) => V::Text(Value::array_json(items).to_string()),
         };
         owned.into_sql(a)
     }

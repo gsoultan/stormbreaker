@@ -7,6 +7,7 @@
 //! carried over with the tool Rust has for it.
 
 use crate::schema::{Check, Column, ColumnType, ForeignKey, Index};
+use crate::value::Value;
 
 /// One SQL engine's spelling of the things stormbreaker emits.
 pub trait Dialect: Send + Sync + 'static {
@@ -21,6 +22,9 @@ pub trait Dialect: Send + Sync + 'static {
     const ROW_LOCKS: bool = true;
     /// Whether an index can have a WHERE clause.
     const PARTIAL_INDEXES: bool = true;
+    /// Whether an index can cover an unbounded text column. Where it
+    /// cannot, an indexed `String` with no `max_len` is `varchar(255)`.
+    const INDEXES_TEXT: bool = true;
 
     /// Appends `ident`, quoted.
     fn quote(buf: &mut String, ident: &str);
@@ -30,6 +34,39 @@ pub trait Dialect: Send + Sync + 'static {
 
     /// What OFFSET needs before it when there is no LIMIT.
     fn no_limit(_buf: &mut String) {}
+
+    /// Whether arrays are native. Where not, they are JSON arrays and a
+    /// search binds its element as JSON does.
+    const NATIVE_ARRAYS: bool = false;
+
+    /// Appends "array column `col` (already quoted and qualified) holds the
+    /// value bound at placeholder `n`".
+    fn array_contains(buf: &mut String, col: &str, n: usize) {
+        buf.push_str("EXISTS (SELECT 1 FROM json_each(");
+        buf.push_str(col);
+        buf.push_str(") WHERE value = ");
+        Self::placeholder(buf, n);
+        buf.push(')');
+    }
+
+    /// The value an [`array_contains`](Self::array_contains) binds for
+    /// element `v`.
+    fn array_elem_arg(v: &Value) -> Value {
+        match v {
+            Value::Uuid(u) => Value::Text(u.to_string()),
+            other => other.clone(),
+        }
+    }
+
+    /// The current time, as soft delete stamps it.
+    fn now() -> &'static str {
+        "CURRENT_TIMESTAMP"
+    }
+
+    /// After an upsert's conflict clause, whatever makes the row's
+    /// generated key readable when the row was updated rather than
+    /// inserted. Only MySQL needs this.
+    fn upsert_key(_buf: &mut String, _key: &str) {}
 
     /// The column's type as this engine names it in DDL and as introspection
     /// normalises what the catalogue reports, so the two compare as strings.
@@ -61,6 +98,12 @@ pub trait Dialect: Send + Sync + 'static {
     /// The statement that serialises concurrent migrators inside the
     /// migration's transaction, if the engine has one.
     fn migration_lock() -> Option<&'static str> {
+        None
+    }
+
+    /// Releases [`migration_lock`](Self::migration_lock) where ending the
+    /// transaction does not.
+    fn migration_unlock() -> Option<&'static str> {
         None
     }
 
@@ -349,7 +392,7 @@ pub trait Dialect: Send + Sync + 'static {
 }
 
 /// `"alias".` before a column, when there is an alias.
-fn qualify<D: Dialect + ?Sized>(buf: &mut String, qualifier: Option<&str>) {
+pub(crate) fn qualify<D: Dialect + ?Sized>(buf: &mut String, qualifier: Option<&str>) {
     if let Some(q) = qualifier {
         D::quote(buf, q);
         buf.push('.');
@@ -384,6 +427,19 @@ impl Dialect for Postgres {
         buf.push_str(&n.to_string());
     }
 
+    const NATIVE_ARRAYS: bool = true;
+
+    fn array_elem_arg(v: &Value) -> Value {
+        v.clone()
+    }
+
+    fn array_contains(buf: &mut String, col: &str, n: usize) {
+        Self::placeholder(buf, n);
+        buf.push_str(" = ANY (");
+        buf.push_str(col);
+        buf.push(')');
+    }
+
     fn type_name(ty: ColumnType, _auto: bool) -> String {
         match ty {
             ColumnType::Bool => "boolean".into(),
@@ -401,10 +457,25 @@ impl Dialect for Postgres {
             ColumnType::Date => "date".into(),
             ColumnType::Json => "jsonb".into(),
             ColumnType::Decimal => "numeric".into(),
+            ColumnType::Array(e) => format!("{}[]", Self::type_name(e.column_type(), false)),
         }
     }
 
     fn normalize_type(raw: &str, max_len: Option<i64>) -> String {
+        // An array reads back as its element's udt name with a leading `_`.
+        if let Some(elem) = raw.strip_prefix('_') {
+            let base = match elem {
+                "bool" => "boolean",
+                "int2" => "smallint",
+                "int4" => "integer",
+                "int8" => "bigint",
+                "float4" => "real",
+                "float8" => "double precision",
+                "varchar" => "character varying",
+                other => other,
+            };
+            return format!("{}[]", Self::normalize_type(base, None));
+        }
         match raw {
             "character varying" | "varchar" => match max_len {
                 Some(n) => format!("varchar({n})"),
@@ -470,6 +541,18 @@ impl Dialect for Postgres {
     }
 }
 
+/// The generated column that stands in for a MySQL unique index's
+/// predicate.
+/// Whether MySQL needs a column's default written as an expression.
+fn mysql_needs_expression_default(ty: &str) -> bool {
+    let t = ty.to_ascii_lowercase();
+    t.ends_with("text") || t.ends_with("blob") || t == "json" || t == "geometry"
+}
+
+pub(crate) fn mysql_live_column(index: &str) -> String {
+    format!("{index}_live")
+}
+
 /// MySQL 8 and MariaDB.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MySql;
@@ -477,9 +560,10 @@ pub struct MySql;
 impl Dialect for MySql {
     const NAME: &'static str = "mysql";
     const RETURNING: bool = false;
-    // MySQL has no partial index. A soft-delete table's unique index there
-    // covers deleted rows too; phase 4 replaces it with a generated column.
+    // MySQL has no partial index; a unique one is emulated with a
+    // generated column (see `index_statements`).
     const PARTIAL_INDEXES: bool = false;
+    const INDEXES_TEXT: bool = false;
 
     fn drop_foreign_key(table: &str, name: &str) -> String {
         let mut s = String::from("ALTER TABLE ");
@@ -522,6 +606,35 @@ impl Dialect for MySql {
         buf.push_str(" LIMIT 18446744073709551615");
     }
 
+    // UTC whatever the session's time zone, as the driver reads and writes
+    // timestamps in UTC.
+    fn now() -> &'static str {
+        "UTC_TIMESTAMP(6)"
+    }
+
+    // LAST_INSERT_ID(expr) sets the value the connection reports, so an
+    // update reports the existing row's key as an insert would.
+    fn upsert_key(buf: &mut String, key: &str) {
+        buf.push_str(", ");
+        Self::quote(buf, key);
+        buf.push_str(" = LAST_INSERT_ID(");
+        Self::quote(buf, key);
+        buf.push(')');
+    }
+
+    fn array_contains(buf: &mut String, col: &str, n: usize) {
+        buf.push_str("JSON_CONTAINS(");
+        buf.push_str(col);
+        buf.push_str(", ");
+        Self::placeholder(buf, n);
+        buf.push(')');
+    }
+
+    // The element as a JSON document, so `true` is not the integer 1.
+    fn array_elem_arg(v: &Value) -> Value {
+        Value::Text(v.elem_json().to_string())
+    }
+
     fn type_name(ty: ColumnType, _auto: bool) -> String {
         match ty {
             ColumnType::Bool => "tinyint(1)".into(),
@@ -534,16 +647,43 @@ impl Dialect for MySql {
             ColumnType::Varchar(n) => format!("varchar({n})"),
             ColumnType::Bytes => "longblob".into(),
             ColumnType::Uuid => "char(36)".into(),
-            ColumnType::Timestamp => "timestamp(6)".into(),
+            // DATETIME, not TIMESTAMP: TIMESTAMP shifts values by the
+            // session's time zone and ends in 2038. The driver writes UTC.
+            ColumnType::Timestamp => "datetime(6)".into(),
             ColumnType::DateTime => "datetime(6)".into(),
             ColumnType::Date => "date".into(),
             ColumnType::Json => "json".into(),
             ColumnType::Decimal => "decimal(65,30)".into(),
+            // A JSON array.
+            ColumnType::Array(_) => "json".into(),
         }
     }
 
     fn normalize_type(raw: &str, _max_len: Option<i64>) -> String {
-        raw.to_ascii_lowercase()
+        let t = raw.trim().to_ascii_lowercase();
+        // MariaDB and MySQL 5.7 report integer display widths, `int(11)`,
+        // which change nothing but the width the client pads to; only
+        // `tinyint(1)` (the boolean) is kept.
+        for base in ["bigint", "mediumint", "smallint", "int", "tinyint"] {
+            if let Some(rest) = t.strip_prefix(base).and_then(|r| r.strip_prefix('(')) {
+                if let Some((width, tail)) = rest.split_once(')') {
+                    if width.chars().all(|c| c.is_ascii_digit()) && !(base == "tinyint" && width == "1") {
+                        return format!("{base}{tail}");
+                    }
+                }
+            }
+        }
+        t
+    }
+
+    fn migration_lock() -> Option<&'static str> {
+        // A named lock held by the connection, waited on for up to a
+        // minute; released before the migration commits or rolls back.
+        Some("SELECT GET_LOCK('stormbreaker_migrate', 60)")
+    }
+
+    fn migration_unlock() -> Option<&'static str> {
+        Some("SELECT RELEASE_LOCK('stormbreaker_migrate')")
     }
 
     fn column_ddl(c: &Column, ty: &str) -> String {
@@ -562,7 +702,38 @@ impl Dialect for MySql {
         }
         if let Some(d) = &c.default {
             s.push_str(" DEFAULT ");
-            s.push_str(d);
+            // MySQL takes no literal default on a TEXT, BLOB or JSON
+            // column, only an expression in parentheses (8.0.13 and
+            // later; MariaDB takes both).
+            if mysql_needs_expression_default(ty) && !d.starts_with('(') {
+                s.push('(');
+                s.push_str(d);
+                s.push(')');
+            } else {
+                s.push_str(d);
+            }
+        }
+        s
+    }
+
+    // A string default goes in as an expression: TEXT columns take no
+    // other kind, and VARCHAR ones read it back the same.
+    fn set_default(table: &str, column: &str, default: Option<&str>) -> String {
+        let mut s = String::from("ALTER TABLE ");
+        Self::quote(&mut s, table);
+        s.push_str(" ALTER COLUMN ");
+        Self::quote(&mut s, column);
+        match default {
+            Some(d) if d.starts_with('\'') => {
+                s.push_str(" SET DEFAULT (");
+                s.push_str(d);
+                s.push(')');
+            }
+            Some(d) => {
+                s.push_str(" SET DEFAULT ");
+                s.push_str(d);
+            }
+            None => s.push_str(" DROP DEFAULT"),
         }
         s
     }
@@ -583,10 +754,52 @@ impl Dialect for MySql {
         s
     }
 
+    // No partial index: a unique index over live rows only becomes a
+    // unique index over its columns plus a generated column that is 1 where
+    // the predicate holds and NULL elsewhere, and unique indexes let NULLs
+    // repeat.
+    fn index_statements(table: &str, i: &Index) -> Vec<String> {
+        if i.full_text {
+            return Self::create_full_text(table, i);
+        }
+        let Some(p) = i.predicate.as_deref().filter(|_| i.unique) else {
+            return vec![Self::create_index(table, i)];
+        };
+        let live = mysql_live_column(&i.name);
+        let mut add = String::from("ALTER TABLE ");
+        Self::quote(&mut add, table);
+        add.push_str(" ADD COLUMN ");
+        Self::quote(&mut add, &live);
+        add.push_str(" tinyint AS (IF(");
+        add.push_str(p);
+        add.push_str(", 1, NULL)) VIRTUAL");
+        let mut whole = i.clone();
+        whole.predicate = None;
+        whole.columns.push(live);
+        vec![add, Self::create_index(table, &whole)]
+    }
+
+    fn drop_index_statements(table: &str, i: &Index) -> Vec<String> {
+        if i.full_text {
+            return Self::drop_full_text(table, &i.name);
+        }
+        let mut out = vec![Self::drop_index(table, &i.name)];
+        if i.unique && i.predicate.is_some() {
+            let mut s = String::from("ALTER TABLE ");
+            Self::quote(&mut s, table);
+            s.push_str(" DROP COLUMN ");
+            Self::quote(&mut s, &mysql_live_column(&i.name));
+            out.push(s);
+        }
+        out
+    }
+
     fn drop_check(table: &str, name: &str) -> String {
         let mut s = String::from("ALTER TABLE ");
         Self::quote(&mut s, table);
-        s.push_str(" DROP CHECK ");
+        // DROP CONSTRAINT, which MySQL 8.0.19+ and MariaDB both accept;
+        // MariaDB has no DROP CHECK.
+        s.push_str(" DROP CONSTRAINT ");
         Self::quote(&mut s, name);
         s
     }
@@ -616,7 +829,18 @@ impl Dialect for MySql {
         Self::quote(buf, column);
         buf.push_str(") AGAINST (");
         Self::placeholder(buf, n);
-        buf.push_str(" IN NATURAL LANGUAGE MODE)");
+        buf.push_str(" IN BOOLEAN MODE)");
+    }
+
+    // Every word required, each as a quoted phrase so that boolean-mode
+    // operators in the text are searched for rather than parsed.
+    fn full_text_query(text: &str) -> String {
+        text.split_whitespace()
+            .map(|w| w.replace('"', ""))
+            .filter(|w| !w.is_empty())
+            .map(|w| format!("+\"{w}\""))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }
 
@@ -669,6 +893,8 @@ impl Dialect for Sqlite {
             ColumnType::Date => "DATE TEXT".into(),
             ColumnType::Json => "JSON TEXT".into(),
             ColumnType::Decimal => "DECIMAL TEXT".into(),
+            // A JSON array, as text.
+            ColumnType::Array(_) => "JSON TEXT".into(),
         }
     }
 

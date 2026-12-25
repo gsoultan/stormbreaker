@@ -20,7 +20,7 @@ The storm revision each phase was checked against is recorded below.
 | Dialect is a build-time parameter | Dialect is a zero-sized type parameter | Monomorphisation gives "no dialect branch at run time" for free. |
 | `Executor` port, four methods (ADR-0005) | `Executor` trait, two methods, plus `Database`/`Transaction` (ADR-0011) | Object-safe, so it can be decorated (hooks, caching, counting). `CopyFrom` and `Batch` come back with phase 3. |
 | caduceus, storm's own pure-Go drivers | [dbio](https://github.com/gsoultan/dbio), caduceus's Rust port | PostgreSQL runs on `dbio-postgres`, and MySQL will run on `dbio-mysql`. dbio has no SQLite driver, so SQLite runs on rusqlite's bundled libsqlite3, as storm reaches SQLite outside caduceus. Only `driver/` names a driver. |
-| Blocking `database/sql`-style calls | A blocking port over dbio's blocking connections and pool | Same model as storm in Go. dbio's async API runs on kinetio, a thread-per-core runtime whose connections belong to one core; a kinetio front end comes later as a feature. From tokio, call the port through `spawn_blocking`. |
+| Blocking `database/sql`-style calls | A blocking port over dbio's blocking connections and pool | Same model as storm in Go. dbio's async API runs on kinetio, a thread-per-core runtime whose connections belong to one core; the async API (`aio`, phase 4c) runs on it behind the `kinetio` feature. From tokio, call the blocking port through `spawn_blocking`. |
 | `migrate.Auto` + `DestructiveError` | `migrate::auto` + `Error::Destructive` | Same contract: refuse the whole plan, advisory lock, plan after the lock, one transaction. |
 | `AutoOptions.Accept` | `AutoOptions::accept` | Same. |
 | SQLite table rebuild | Same, `ChangeKind::RebuildTable` | Same guard, plus `PRAGMA foreign_key_check` before commit. |
@@ -93,11 +93,42 @@ Checked against storm `main` at `ad7b640` (still no storm commits since phase 2)
 - Result-column checking for `sql!` (the tuple type against the prepared statement's columns), and a `sql!` statement as a join source.
 - Pipelined batches.
 
-### Phase 4 — more engines
+### Phase 4a — MySQL and MariaDB at run time
 
-- MySQL/MariaDB at run time (dbio-mysql), with `auto` and introspection.
-- An async front end on dbio's kinetio runtime, behind a feature.
-- Array columns.
+Checked against storm `main` at `ad7b640` (still no storm commits since phase 2).
+
+- [x] `driver::mysql::MySqlDb` and `MySqlTx` on dbio-mysql (blocking, pooled; `mysql` feature). Constraint errors (duplicate key, foreign key, NOT NULL, CHECK) map to `Error::Constraint` with the constraint's name.
+- [x] Generated keys without `RETURNING`: a new `Executor::insert_keys` reads the connection's last insert id. A multi-row insert's keys are one consecutive run spaced by `auto_increment_increment`, which InnoDB guarantees for a VALUES list. An upsert that updates reports the existing row's key through `LAST_INSERT_ID(key)`, as `RETURNING` does elsewhere.
+- [x] Introspection from `information_schema`: columns (display widths dropped, MySQL 8's unquoted and MariaDB's quoted defaults read alike), indexes (the index MySQL adds for a foreign key is the key's, not the model's), foreign keys, CHECK constraints (MariaDB's JSON check is read as the column's type). `migrate::auto` and `plan` work on MySQL.
+- [x] Unique indexes over live rows (soft delete) without partial indexes: a virtual column that is 1 where the predicate holds and NULL elsewhere, added to the unique index; read back as the partial index the model declares.
+- [x] Migrations hold `GET_LOCK` and release it before the transaction ends, so a pooled connection never keeps it. MySQL commits around each DDL statement, so a failure half way leaves the earlier steps applied; the destructive-step guard still refuses a plan before anything runs.
+- [x] UTC throughout: `Timestamp` columns are `DATETIME(6)` (no session time-zone shift, no 2038 limit) and soft delete stamps `UTC_TIMESTAMP(6)`.
+- [x] An indexed `String` with no `max_len` is `varchar(255)` on MySQL, which cannot index `LONGTEXT`.
+- [x] Full-text search in boolean mode with every word required, matching PostgreSQL and SQLite.
+- [x] Every shared suite (phases 2 to 3c and the end-to-end test) runs on MySQL 8.4 and MariaDB 11.4 in CI.
+
+### Phase 4b — array columns
+
+- [x] `Vec<T>` columns for `bool`, `i16`, `i32`, `i64`, `f32`, `f64`, `String` and `Uuid` (`ArrayElem`): native arrays on PostgreSQL (binary encoding both ways), JSON arrays on MySQL and SQLite.
+- [x] `Col::contains(v)`: `$1 = ANY (col)` on PostgreSQL, `JSON_CONTAINS(col, ?)` on MySQL, `EXISTS (SELECT 1 FROM json_each(col) ...)` on SQLite.
+- [x] Migrations read array columns back as declared (PostgreSQL's `_int8`-style names, MySQL's and MariaDB's JSON), so the plan stays empty.
+
+### Phase 4c — the async API on kinetio
+
+- [x] `aio::AsyncExecutor`, `AsyncDatabase`, `AsyncTransaction`: the port, awaited. Runtime-agnostic traits; the drivers behind the `kinetio` feature are `AsyncPgDb`/`AsyncPgTx` and `AsyncMySqlDb`/`AsyncMySqlTx` on dbio's kinetio API.
+- [x] Async terminals for queries (`all`, `first`, `count`, `exists`, `project`, `pluck`, `update`, `delete`, `delete_all`, `force_delete`, `restore`), `AsyncCrud` (insert, insert_many, upsert, update, update_columns, delete, force_delete, restore, find, get), `Tracked::save_async` and raw SQL. Each builds its statement with the blocking call's code: the statements are refactored into shared builders, so the two cannot drift.
+- [x] Lifecycle hooks get `aio::Offline`, an executor that refuses statements: hooks that change only the row run unchanged; hooks that query fail the call.
+- [x] One suite on PostgreSQL, MySQL 8.4 and MariaDB 11.4, and a recorder test that pins the statements.
+
+Still blocking: migrations, joins, grouping, unions, eager loading and `copy_from`.
+
+### Later — more for MySQL and async
+
+- `sql!` build-time checks against MySQL.
+- Async joins, grouping, unions and eager loading; async `copy_from` (PostgreSQL `COPY`).
+
+### Later — more engines
+
 - SQL Server (dbio-mssql), Oracle (experimental), CockroachDB (PostgreSQL client, with its refusals), ClickHouse (emulated keys and counts).
 - Functions, views and triggers as part of the model; partitions; range types.
 

@@ -1,9 +1,9 @@
 //! Reading a live schema back into [`Table`]s.
 
-use crate::dialect::{Dialect, Postgres, Sqlite};
+use crate::dialect::{Dialect, MySql, Postgres, Sqlite};
 use crate::error::{Error, Result};
 use crate::executor::Executor;
-use crate::schema::{Check, Column, ForeignKey, Index, Table};
+use crate::schema::{normalize_predicate, Check, Column, ForeignKey, Index, Table};
 use crate::value::{SqlType, Value};
 
 /// A dialect whose catalogue stormbreaker can read.
@@ -321,7 +321,7 @@ impl Introspect for Postgres {
             });
         }
         let cols = db.query(
-            "SELECT c.table_name::text, c.column_name::text, c.data_type::text, \
+            "SELECT c.table_name::text, c.column_name::text, CASE WHEN c.data_type = 'ARRAY' THEN c.udt_name::text ELSE c.data_type::text END, \
                         c.character_maximum_length::bigint, c.is_nullable::text, c.column_default::text, \
                         c.is_identity::text, \
                         EXISTS (SELECT 1 FROM information_schema.table_constraints tc \
@@ -508,5 +508,263 @@ impl Introspect for Postgres {
             }
         }
         Ok(out)
+    }
+}
+
+/// Reads one catalogue row's values in order.
+struct Cells(std::vec::IntoIter<Value>);
+
+impl Cells {
+    fn next(&mut self) -> Result<Value> {
+        self.0
+            .next()
+            .ok_or_else(|| Error::Unsupported("short catalogue row".into()))
+    }
+}
+
+/// A MySQL `COLUMN_DEFAULT` as SQL. MySQL 8 reports a literal default
+/// unquoted (and an expression with `DEFAULT_GENERATED` in `EXTRA`);
+/// MariaDB quotes literals itself and reports a NULL default as `NULL`.
+fn mysql_default(raw: Option<String>, generated: bool, mariadb: bool) -> Option<String> {
+    let d = raw?;
+    if d.eq_ignore_ascii_case("null") && mariadb {
+        return None;
+    }
+    if generated {
+        if let Some(lit) = mysql_expression_literal(&d) {
+            return Some(lit);
+        }
+    }
+    if generated || mariadb || d.parse::<f64>().is_ok() || d.starts_with('\'') {
+        return Some(d);
+    }
+    if d.eq_ignore_ascii_case("current_timestamp") || d.to_ascii_lowercase().starts_with("current_timestamp(") {
+        return Some(d);
+    }
+    Some(format!("'{}'", d.replace('\'', "''")))
+}
+
+/// A string literal that MySQL 8 reports from an expression default, such
+/// as `_utf8mb4\'it\\\'s\'` for `('it''s')`, as plain SQL.
+fn mysql_expression_literal(d: &str) -> Option<String> {
+    let rest = d.strip_prefix('_')?;
+    let start = rest.find("\\'")?;
+    if !rest[..start].chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let body = rest[start..].strip_prefix("\\'")?.strip_suffix("\\'")?;
+    let body = unescape(&unescape(body));
+    Some(format!("'{}'", body.replace('\'', "''")))
+}
+
+/// One level of backslash escapes undone.
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(n) = chars.next() {
+                out.push(n);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The predicate inside a live column's `IF(predicate, 1, NULL)`.
+fn mysql_live_predicate(expr: &str) -> Option<String> {
+    let lower = expr.to_ascii_lowercase();
+    let start = lower.find("if(")? + 3;
+    let end = lower.rfind(",1,null)").or_else(|| lower.rfind(", 1, null)"))?;
+    Some(expr.get(start..end)?.trim().to_string())
+}
+
+impl Introspect for MySql {
+    fn tables<E: Executor<Dialect = Self> + ?Sized>(db: &E) -> Result<Vec<Table>> {
+        let version = db
+            .query("SELECT VERSION()", &[])?
+            .into_iter()
+            .next()
+            .and_then(|r| r.into_iter().next())
+            .map(text)
+            .transpose()?
+            .unwrap_or_default();
+        let mariadb = version.to_ascii_lowercase().contains("mariadb");
+        let mut out: Vec<Table> = Vec::new();
+        // (table, generated column, its expression)
+        let mut live: Vec<(String, String, String)> = Vec::new();
+        for r in db.query(
+            "SELECT TABLE_NAME FROM information_schema.TABLES \
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE' ORDER BY TABLE_NAME",
+            &[],
+        )? {
+            let mut c = Cells(r.into_iter());
+            out.push(Table {
+                name: text(c.next()?)?,
+                columns: Vec::new(),
+                indexes: Vec::new(),
+                foreign_keys: Vec::new(),
+                checks: Vec::new(),
+            });
+        }
+        for r in db.query(
+            "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, CHARACTER_MAXIMUM_LENGTH, IS_NULLABLE, \
+                    COLUMN_DEFAULT, EXTRA, COLUMN_KEY, GENERATION_EXPRESSION \
+             FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() \
+             ORDER BY TABLE_NAME, ORDINAL_POSITION",
+            &[],
+        )? {
+            let mut c = Cells(r.into_iter());
+            let table = text(c.next()?)?;
+            let name = text(c.next()?)?;
+            let ty = text(c.next()?)?;
+            let len = Option::<i64>::from_value(c.next()?)?;
+            let nullable = text(c.next()?)? == "YES";
+            let default = opt_text(c.next()?)?;
+            let extra = text(c.next()?)?.to_ascii_lowercase();
+            let key = text(c.next()?)?;
+            let generated = opt_text(c.next()?)?.unwrap_or_default();
+            if extra.contains("generated") && name.ends_with("_live") && !generated.is_empty() {
+                // A unique index's predicate, folded back into the index
+                // below.
+                live.push((table, name, generated));
+                continue;
+            }
+            if let Some(t) = out.iter_mut().find(|t| t.name == table) {
+                t.columns.push(Column {
+                    name,
+                    ty: None,
+                    type_name: MySql::normalize_type(&ty, len),
+                    nullable,
+                    primary_key: key == "PRI",
+                    auto_increment: extra.contains("auto_increment"),
+                    default: mysql_default(default, extra.contains("default_generated"), mariadb),
+                    renamed_from: None,
+                });
+            }
+        }
+        // Foreign keys first: MySQL gives each one an index of its own name
+        // when no index covers it, which is the key's, not the model's.
+        for r in db.query(
+            "SELECT k.CONSTRAINT_NAME, k.TABLE_NAME, k.REFERENCED_TABLE_NAME, k.COLUMN_NAME, \
+                    k.REFERENCED_COLUMN_NAME, rc.DELETE_RULE \
+             FROM information_schema.KEY_COLUMN_USAGE k \
+             JOIN information_schema.REFERENTIAL_CONSTRAINTS rc \
+               ON rc.CONSTRAINT_SCHEMA = k.CONSTRAINT_SCHEMA AND rc.CONSTRAINT_NAME = k.CONSTRAINT_NAME \
+              AND rc.TABLE_NAME = k.TABLE_NAME \
+             WHERE k.TABLE_SCHEMA = DATABASE() AND k.REFERENCED_TABLE_NAME IS NOT NULL \
+             ORDER BY k.TABLE_NAME, k.CONSTRAINT_NAME, k.ORDINAL_POSITION",
+            &[],
+        )? {
+            let mut c = Cells(r.into_iter());
+            let name = text(c.next()?)?;
+            let table = text(c.next()?)?;
+            let ref_table = text(c.next()?)?;
+            let col = text(c.next()?)?;
+            let ref_col = text(c.next()?)?;
+            let on_delete = text(c.next()?)?.to_ascii_uppercase();
+            if let Some(t) = out.iter_mut().find(|t| t.name == table) {
+                match t
+                    .foreign_keys
+                    .iter_mut()
+                    .find(|f| f.name.as_deref() == Some(name.as_str()))
+                {
+                    Some(f) => {
+                        f.columns.push(col);
+                        f.ref_columns.push(ref_col);
+                    }
+                    None => t.foreign_keys.push(ForeignKey {
+                        name: Some(name),
+                        columns: vec![col],
+                        ref_table,
+                        ref_columns: vec![ref_col],
+                        on_delete,
+                    }),
+                }
+            }
+        }
+        for r in db.query(
+            "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME, INDEX_TYPE \
+             FROM information_schema.STATISTICS \
+             WHERE TABLE_SCHEMA = DATABASE() AND INDEX_NAME <> 'PRIMARY' \
+             ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX",
+            &[],
+        )? {
+            let mut c = Cells(r.into_iter());
+            let table = text(c.next()?)?;
+            let iname = text(c.next()?)?;
+            let unique = int(c.next()?)? == 0;
+            let col = text(c.next()?)?;
+            let full_text = text(c.next()?)?.eq_ignore_ascii_case("FULLTEXT");
+            if let Some(t) = out.iter_mut().find(|t| t.name == table) {
+                if t.foreign_keys.iter().any(|f| f.name.as_deref() == Some(iname.as_str())) {
+                    continue;
+                }
+                match t.indexes.iter_mut().find(|i| i.name == iname) {
+                    Some(i) => i.columns.push(col),
+                    None => t.indexes.push(Index {
+                        name: iname,
+                        columns: vec![col],
+                        unique,
+                        predicate: None,
+                        full_text,
+                    }),
+                }
+            }
+        }
+        for (table, col, expr) in &live {
+            let Some(t) = out.iter_mut().find(|t| &t.name == table) else {
+                continue;
+            };
+            for i in t.indexes.iter_mut().filter(|i| i.columns.last() == Some(col)) {
+                i.columns.pop();
+                i.predicate = mysql_live_predicate(expr);
+            }
+        }
+        for r in db.query(
+            "SELECT tc.TABLE_NAME, cc.CONSTRAINT_NAME, cc.CHECK_CLAUSE \
+             FROM information_schema.TABLE_CONSTRAINTS tc \
+             JOIN information_schema.CHECK_CONSTRAINTS cc \
+               ON cc.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME = tc.CONSTRAINT_NAME \
+             WHERE tc.TABLE_SCHEMA = DATABASE() AND tc.CONSTRAINT_TYPE = 'CHECK' \
+             ORDER BY 1, 2",
+            &[],
+        )? {
+            let mut c = Cells(r.into_iter());
+            let table = text(c.next()?)?;
+            let name = text(c.next()?)?;
+            let expr = text(c.next()?)?;
+            if let Some(t) = out.iter_mut().find(|t| t.name == table) {
+                // MariaDB's JSON is LONGTEXT with a check named after the
+                // column: that is the column's type, not a check.
+                let json_of = normalize_predicate(&expr) == format!("json_valid{}", name.to_ascii_lowercase());
+                if let Some(col) = t.columns.iter_mut().find(|c| json_of && c.name == name) {
+                    col.type_name = "json".into();
+                    continue;
+                }
+                if t.checks.iter().any(|c| c.name == name) {
+                    continue;
+                }
+                t.checks.push(Check { name, expr });
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod mysql_default_tests {
+    use super::mysql_default;
+
+    #[test]
+    fn expression_literals_read_back_as_plain_sql() {
+        let d = |s: &str| mysql_default(Some(s.into()), true, false);
+        assert_eq!(d(r"_utf8mb4\'none\'").as_deref(), Some("'none'"));
+        assert_eq!(d(r"_latin1\'it\\\'s\'").as_deref(), Some("'it''s'"));
+        assert_eq!(d("1").as_deref(), Some("1"));
+        assert_eq!(d("CURRENT_TIMESTAMP").as_deref(), Some("CURRENT_TIMESTAMP"));
+        assert_eq!(mysql_default(Some("y".into()), false, false).as_deref(), Some("'y'"));
     }
 }

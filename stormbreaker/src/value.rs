@@ -1,7 +1,7 @@
 //! Values crossing the driver port, and the mapping from Rust types to them.
 
 use crate::error::DecodeError;
-use crate::schema::ColumnType;
+use crate::schema::{ColumnType, Elem};
 
 /// One bound argument or one decoded column.
 ///
@@ -24,6 +24,8 @@ pub enum Value {
     Date(chrono::NaiveDate),
     Json(serde_json::Value),
     Decimal(rust_decimal::Decimal),
+    /// An array column's value: its element type and its elements.
+    Array(Elem, Vec<Value>),
 }
 
 impl Value {
@@ -45,6 +47,30 @@ impl Value {
             Value::Date(_) => "date",
             Value::Json(_) => "json",
             Value::Decimal(_) => "decimal",
+            Value::Array(..) => "array",
+        }
+    }
+
+    /// An array's elements as a JSON array, the form engines without
+    /// arrays store: numbers, strings and booleans.
+    #[cfg_attr(not(any(feature = "sqlite", feature = "mysql")), allow(dead_code))]
+    pub(crate) fn array_json(items: &[Value]) -> serde_json::Value {
+        serde_json::Value::Array(items.iter().map(Value::elem_json).collect())
+    }
+
+    /// One element as JSON, and the form a search for it binds as.
+    pub(crate) fn elem_json(&self) -> serde_json::Value {
+        use serde_json::Value as J;
+        match self {
+            Value::Bool(b) => J::Bool(*b),
+            Value::I16(n) => J::from(*n),
+            Value::I32(n) => J::from(*n),
+            Value::I64(n) => J::from(*n),
+            Value::F32(f) => J::from(f64::from(*f)),
+            Value::F64(f) => J::from(*f),
+            Value::Text(t) => J::String(t.clone()),
+            Value::Uuid(u) => J::String(u.to_string()),
+            _ => J::Null,
         }
     }
 
@@ -305,5 +331,56 @@ impl<T: SqlType> SqlType for Option<T> {
             Value::Null(_) => Ok(None),
             v => T::from_value(v).map(Some),
         }
+    }
+}
+
+/// A type that can be an element of an array column (`Vec<T>`).
+pub trait ArrayElem: SqlType {
+    const ELEM: Elem;
+}
+
+macro_rules! array_elem {
+    ($($t:ty => $e:ident),+) => {$(
+        impl ArrayElem for $t {
+            const ELEM: Elem = Elem::$e;
+        }
+    )+};
+}
+
+array_elem!(bool => Bool, i16 => SmallInt, i32 => Int, i64 => BigInt, f32 => Real, f64 => Double, String => Text, uuid::Uuid => Uuid);
+
+/// A JSON element as the value its element type decodes from.
+fn json_elem(j: serde_json::Value) -> Value {
+    use serde_json::Value as J;
+    match j {
+        J::Bool(b) => Value::Bool(b),
+        J::Number(n) => match n.as_i64() {
+            Some(i) => Value::I64(i),
+            None => Value::F64(n.as_f64().unwrap_or(f64::NAN)),
+        },
+        J::String(s) => Value::Text(s),
+        J::Null => Value::Null(ColumnType::Text),
+        other => Value::Json(other),
+    }
+}
+
+impl<T: ArrayElem> SqlType for Vec<T> {
+    const COLUMN_TYPE: ColumnType = ColumnType::Array(T::ELEM);
+
+    fn to_value(&self) -> Value {
+        Value::Array(T::ELEM, self.iter().map(SqlType::to_value).collect())
+    }
+
+    fn from_value(v: Value) -> Result<Self, DecodeError> {
+        let items = match v {
+            Value::Array(_, items) => items,
+            Value::Json(serde_json::Value::Array(items)) => items.into_iter().map(json_elem).collect(),
+            Value::Text(ref s) => match serde_json::from_str::<serde_json::Value>(s) {
+                Ok(serde_json::Value::Array(items)) => items.into_iter().map(json_elem).collect(),
+                _ => return Err(DecodeError::new("array", &v)),
+            },
+            other => return Err(DecodeError::new("array", &other)),
+        };
+        items.into_iter().map(T::from_value).collect()
     }
 }

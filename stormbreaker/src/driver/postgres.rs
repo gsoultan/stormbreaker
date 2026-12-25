@@ -10,8 +10,8 @@ use dbio_postgres::{Conn, Manager, Pool, PoolConfig, ToSql, Uuid as PgUuid};
 
 use crate::dialect::Postgres;
 use crate::error::{ConstraintKind, DecodeError, Error, Result};
-use crate::schema::ColumnType;
-use crate::value::{Row, Value};
+use crate::schema::{ColumnType, Elem};
+use crate::value::{Row, SqlType, Value};
 
 type PooledOwned = dbio_core::pool::PooledOwned<Manager>;
 
@@ -252,6 +252,7 @@ impl ToSql for Arg<'_> {
             Value::Date(_) => oid::DATE,
             Value::Json(_) => oid::JSONB,
             Value::Decimal(_) => oid::NUMERIC,
+            Value::Array(e, _) => array_oid(*e),
         }
     }
 
@@ -272,6 +273,20 @@ impl ToSql for Arg<'_> {
             Value::Date(d) => PgDate(days_since_2000(*d)).to_sql(ty, out),
             Value::Json(j) => j.to_string().to_sql(ty, out),
             Value::Decimal(d) => Numeric(d.to_string()).to_sql(ty, out),
+            Value::Array(e, items) => match e {
+                Elem::Bool => typed::<bool>(items).to_sql(ty, out),
+                Elem::SmallInt => typed::<i16>(items).to_sql(ty, out),
+                Elem::Int => typed::<i32>(items).to_sql(ty, out),
+                Elem::BigInt => typed::<i64>(items).to_sql(ty, out),
+                Elem::Real => typed::<f32>(items).to_sql(ty, out),
+                Elem::Double => typed::<f64>(items).to_sql(ty, out),
+                Elem::Text => text_array(items, out),
+                Elem::Uuid => typed::<uuid::Uuid>(items)
+                    .into_iter()
+                    .map(|u| PgUuid(*u.as_bytes()))
+                    .collect::<Vec<_>>()
+                    .to_sql(ty, out),
+            },
         }
     }
 }
@@ -292,7 +307,52 @@ fn null_oid(ty: &ColumnType) -> u32 {
         ColumnType::Date => oid::DATE,
         ColumnType::Json => oid::JSONB,
         ColumnType::Decimal => oid::NUMERIC,
+        ColumnType::Array(e) => array_oid(*e),
     }
+}
+
+fn array_oid(e: Elem) -> u32 {
+    match e {
+        Elem::Bool => oid::BOOL_ARRAY,
+        Elem::SmallInt => oid::INT2_ARRAY,
+        Elem::Int => oid::INT4_ARRAY,
+        Elem::BigInt => oid::INT8_ARRAY,
+        Elem::Real => oid::FLOAT4_ARRAY,
+        Elem::Double => oid::FLOAT8_ARRAY,
+        Elem::Text => oid::TEXT_ARRAY,
+        Elem::Uuid => oid::UUID_ARRAY,
+    }
+}
+
+/// An array's elements as `T`. `Value::Array` is built from a `Vec<T>`, so
+/// every element is already a `T`.
+fn typed<T: SqlType>(items: &[Value]) -> Vec<T> {
+    items.iter().filter_map(|v| T::from_value(v.clone()).ok()).collect()
+}
+
+/// A one-dimensional `text[]` in the binary format, written by hand: the
+/// driver sends a lone string in the text format, which an array element
+/// cannot be.
+fn text_array(items: &[Value], out: &mut Vec<u8>) -> dbio_postgres::Result<IsNull> {
+    let put = |out: &mut Vec<u8>, n: i32| out.extend_from_slice(&n.to_be_bytes());
+    put(out, 1); // dimensions
+    put(out, 0); // no NULLs
+    put(out, oid::TEXT as i32);
+    put(out, i32::try_from(items.len()).unwrap_or(i32::MAX));
+    put(out, 1); // lower bound
+    for v in items {
+        let s = match v {
+            Value::Text(s) => s.as_str(),
+            _ => "",
+        };
+        put(out, i32::try_from(s.len()).unwrap_or(i32::MAX));
+        out.extend_from_slice(s.as_bytes());
+    }
+    Ok(IsNull::No(dbio_postgres::types::Format::Binary))
+}
+
+fn array_value<T: SqlType>(e: Elem, items: Vec<T>) -> Value {
+    Value::Array(e, items.iter().map(SqlType::to_value).collect())
 }
 
 fn pg_epoch() -> chrono::NaiveDate {
@@ -358,10 +418,192 @@ fn read_row(row: &dbio_postgres::Row<'_>) -> Result<Row> {
                         .map_err(|e| decode(format!("numeric {} in column {i}: {e}", n.0)))?,
                 )
             }
+            oid::BOOL_ARRAY => array_value(Elem::Bool, row.get::<Vec<bool>, _>(i).map_err(map_err)?),
+            oid::INT2_ARRAY => array_value(Elem::SmallInt, row.get::<Vec<i16>, _>(i).map_err(map_err)?),
+            oid::INT4_ARRAY => array_value(Elem::Int, row.get::<Vec<i32>, _>(i).map_err(map_err)?),
+            oid::INT8_ARRAY => array_value(Elem::BigInt, row.get::<Vec<i64>, _>(i).map_err(map_err)?),
+            oid::FLOAT4_ARRAY => array_value(Elem::Real, row.get::<Vec<f32>, _>(i).map_err(map_err)?),
+            oid::FLOAT8_ARRAY => array_value(Elem::Double, row.get::<Vec<f64>, _>(i).map_err(map_err)?),
+            oid::TEXT_ARRAY | oid::VARCHAR_ARRAY => {
+                array_value(Elem::Text, row.get::<Vec<String>, _>(i).map_err(map_err)?)
+            }
+            oid::UUID_ARRAY => {
+                let us: Vec<PgUuid> = row.get(i).map_err(map_err)?;
+                array_value(
+                    Elem::Uuid,
+                    us.into_iter().map(|u| uuid::Uuid::from_bytes(u.0)).collect(),
+                )
+            }
             // Text and everything else PostgreSQL can print.
             _ => Value::Text(row.get(i).map_err(map_err)?),
         };
         out.push(v);
     }
     Ok(out)
+}
+
+#[cfg(feature = "kinetio")]
+pub use self::kinetio::{AsyncPgDb, AsyncPgTx};
+
+/// The async driver, on the kinetio runtime.
+#[cfg(feature = "kinetio")]
+mod kinetio {
+    use std::cell::RefCell;
+
+    use dbio_postgres::kinetio::{Conn, Pool, PooledConn};
+    use dbio_postgres::{PoolConfig, ToSql};
+
+    use super::{ended, map_err, pool_err, read_row, Arg};
+    use crate::aio::{AsyncDatabase, AsyncExecutor, AsyncTransaction};
+    use crate::dialect::Postgres;
+    use crate::error::Result;
+    use crate::value::{Row, Value};
+
+    /// A pool of connections to one database for the current kinetio core.
+    /// Clone it freely on that core; give each core its own.
+    #[derive(Clone)]
+    pub struct AsyncPgDb {
+        pool: Pool,
+    }
+
+    impl std::fmt::Debug for AsyncPgDb {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("AsyncPgDb(..)")
+        }
+    }
+
+    impl AsyncPgDb {
+        /// Connects a pool to a URL such as `postgres://user:pass@host/db`,
+        /// opening the first connection now.
+        pub async fn connect(url: &str) -> Result<Self> {
+            Self::connect_with(url, PoolConfig::default()).await
+        }
+
+        /// Connects with your own pool settings.
+        pub async fn connect_with(url: &str, config: PoolConfig) -> Result<Self> {
+            let pool = dbio_postgres::kinetio::pool(url, config).map_err(map_err)?;
+            pool.get().await.map_err(pool_err)?;
+            Ok(AsyncPgDb { pool })
+        }
+
+        /// Wraps a pool you configured yourself.
+        pub fn from_pool(pool: Pool) -> Self {
+            AsyncPgDb { pool }
+        }
+
+        /// The underlying dbio pool.
+        pub fn pool(&self) -> &Pool {
+            &self.pool
+        }
+
+        /// Closes the pool: idle connections now, lent ones as they come
+        /// back.
+        pub fn close(&self) {
+            self.pool.close()
+        }
+    }
+
+    impl AsyncExecutor for AsyncPgDb {
+        type Dialect = Postgres;
+
+        async fn query(&self, sql: &str, args: &[Value]) -> Result<Vec<Row>> {
+            let mut conn = self.pool.get().await.map_err(pool_err)?;
+            query(&mut conn, sql, args).await
+        }
+
+        async fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {
+            let mut conn = self.pool.get().await.map_err(pool_err)?;
+            execute(&mut conn, sql, args).await
+        }
+    }
+
+    impl AsyncDatabase for AsyncPgDb {
+        type Tx = AsyncPgTx;
+
+        async fn begin(&self) -> Result<AsyncPgTx> {
+            let mut conn = self.pool.get().await.map_err(pool_err)?;
+            conn.batch_execute("BEGIN").await.map_err(map_err)?;
+            Ok(AsyncPgTx {
+                conn: RefCell::new(Some(conn)),
+            })
+        }
+    }
+
+    /// A transaction on one pooled connection. Dropped without `commit`,
+    /// its connection is closed and the server rolls it back.
+    ///
+    /// One statement at a time: a statement started while another is still
+    /// running on the same transaction fails rather than waits.
+    pub struct AsyncPgTx {
+        // `Some` while idle; taken out while a statement runs.
+        conn: RefCell<Option<PooledConn>>,
+    }
+
+    impl std::fmt::Debug for AsyncPgTx {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("AsyncPgTx(..)")
+        }
+    }
+
+    impl AsyncPgTx {
+        fn take(&self) -> Result<PooledConn> {
+            self.conn.borrow_mut().take().ok_or_else(ended)
+        }
+
+        fn put(&self, conn: PooledConn) {
+            *self.conn.borrow_mut() = Some(conn);
+        }
+
+        async fn finish(self, sql: &str) -> Result<()> {
+            let mut conn = self.take()?;
+            conn.batch_execute(sql).await.map_err(map_err)
+        }
+    }
+
+    impl AsyncExecutor for AsyncPgTx {
+        type Dialect = Postgres;
+
+        async fn query(&self, sql: &str, args: &[Value]) -> Result<Vec<Row>> {
+            // Taken out for the statement: a future dropped mid-statement
+            // drops the connection with it, ending the transaction.
+            let mut conn = self.take()?;
+            let out = query(&mut conn, sql, args).await;
+            self.put(conn);
+            out
+        }
+
+        async fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {
+            let mut conn = self.take()?;
+            let out = execute(&mut conn, sql, args).await;
+            self.put(conn);
+            out
+        }
+    }
+
+    impl AsyncTransaction for AsyncPgTx {
+        async fn commit(self) -> Result<()> {
+            self.finish("COMMIT").await
+        }
+
+        async fn rollback(self) -> Result<()> {
+            self.finish("ROLLBACK").await
+        }
+    }
+
+    async fn query(conn: &mut Conn, sql: &str, args: &[Value]) -> Result<Vec<Row>> {
+        let params: Vec<Arg<'_>> = args.iter().map(Arg).collect();
+        let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|a| a as &(dyn ToSql + Sync)).collect();
+        let mut rows = conn.query(sql, &refs).await.map_err(map_err)?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().await.map_err(map_err)? {
+            out.push(read_row(&row)?);
+        }
+        Ok(out)
+    }
+
+    async fn execute(conn: &mut Conn, sql: &str, args: &[Value]) -> Result<u64> {
+        let params: Vec<Arg<'_>> = args.iter().map(Arg).collect();
+        let refs: Vec<&(dyn ToSql + Sync)> = params.iter().map(|a| a as &(dyn ToSql + Sync)).collect();
+        conn.execute(sql, &refs).await.map_err(map_err)
+    }
 }

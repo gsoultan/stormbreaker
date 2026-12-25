@@ -42,6 +42,7 @@
 
 extern crate self as stormbreaker;
 
+pub mod aio;
 pub mod cache;
 pub mod dialect;
 pub mod driver;
@@ -63,7 +64,7 @@ pub use query::{
     Union, WithMany, WithManyThrough, WithOne,
 };
 pub use stormbreaker_macros::{sql, Model};
-pub use value::{Row, SqlType, Value};
+pub use value::{ArrayElem, Row, SqlType, Value};
 
 /// Everything a model file needs.
 pub mod prelude {

@@ -180,11 +180,10 @@ fn full_text_match_per_dialect() {
         "{pg}"
     );
     assert_eq!(pg_args, [stormbreaker::Value::Text("rust \"orm\"".into())]);
-    let (my, _) = q.to_sql::<MySql>().unwrap();
-    assert!(
-        my.ends_with("WHERE MATCH (`body`) AGAINST (? IN NATURAL LANGUAGE MODE)"),
-        "{my}"
-    );
+    let (my, my_args) = q.to_sql::<MySql>().unwrap();
+    assert!(my.ends_with("WHERE MATCH (`body`) AGAINST (? IN BOOLEAN MODE)"), "{my}");
+    // Every word required, each a quoted phrase, so operators are searched for.
+    assert_eq!(my_args, [stormbreaker::Value::Text("+\"rust\" +\"orm\"".into())]);
     let (lite, lite_args) = q.to_sql::<Sqlite>().unwrap();
     assert!(
         lite.ends_with("WHERE rowid IN (SELECT rowid FROM \"posts_body_fts\" WHERE \"posts_body_fts\" MATCH ?1)"),
