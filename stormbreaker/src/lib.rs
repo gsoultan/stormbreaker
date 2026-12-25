@@ -59,6 +59,7 @@ pub mod qcache;
 pub mod query;
 pub mod raw;
 pub mod schema;
+pub mod shard;
 pub mod value;
 
 pub use error::{ConstraintError, ConstraintKind, DecodeError, Error, Result};

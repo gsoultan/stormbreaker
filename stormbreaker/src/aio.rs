@@ -150,30 +150,42 @@ fn models<M: Model, D: Dialect>(rows: Vec<Row>) -> Result<Vec<M>> {
 /// The async terminals of a query. Each is its blocking namesake, awaited.
 impl<M: Model> Select<M> {
     /// [`Select::all`], awaited.
-    pub async fn all_async<E: AsyncExecutor + ?Sized>(&self, db: &E) -> Result<Vec<M>> {
+    pub async fn all_async<E: AsyncExecutor + crate::shard::Reaches<M::Shard> + ?Sized>(
+        &self,
+        db: &E,
+    ) -> Result<Vec<M>> {
         let (sql, args) = self.select_stmt::<E::Dialect>()?;
         models::<M, E::Dialect>(db.query(&sql, &args).await?)
     }
 
     /// [`Select::first`], awaited.
-    pub async fn first_async<E: AsyncExecutor + ?Sized>(&self, db: &E) -> Result<Option<M>> {
+    pub async fn first_async<E: AsyncExecutor + crate::shard::Reaches<M::Shard> + ?Sized>(
+        &self,
+        db: &E,
+    ) -> Result<Option<M>> {
         Ok(self.first_query().all_async(db).await?.into_iter().next())
     }
 
     /// [`Select::count`], awaited.
-    pub async fn count_async<E: AsyncExecutor + ?Sized>(&self, db: &E) -> Result<i64> {
+    pub async fn count_async<E: AsyncExecutor + crate::shard::Reaches<M::Shard> + ?Sized>(
+        &self,
+        db: &E,
+    ) -> Result<i64> {
         let (sql, args) = self.count_stmt::<E::Dialect>()?;
         scalar_count(db.query(&sql, &args).await?)
     }
 
     /// [`Select::exists`], awaited.
-    pub async fn exists_async<E: AsyncExecutor + ?Sized>(&self, db: &E) -> Result<bool> {
+    pub async fn exists_async<E: AsyncExecutor + crate::shard::Reaches<M::Shard> + ?Sized>(
+        &self,
+        db: &E,
+    ) -> Result<bool> {
         let (sql, args) = self.exists_stmt::<E::Dialect>()?;
         Ok(!db.query(&sql, &args).await?.is_empty())
     }
 
     /// [`Select::project`], awaited.
-    pub async fn project_async<E: AsyncExecutor + ?Sized, C: Columns<M>>(
+    pub async fn project_async<E: AsyncExecutor + crate::shard::Reaches<M::Shard> + ?Sized, C: Columns<M>>(
         &self,
         db: &E,
         cols: C,
@@ -183,12 +195,20 @@ impl<M: Model> Select<M> {
     }
 
     /// [`Select::pluck`], awaited.
-    pub async fn pluck_async<E: AsyncExecutor + ?Sized, T: SqlType>(&self, db: &E, col: Col<M, T>) -> Result<Vec<T>> {
+    pub async fn pluck_async<E: AsyncExecutor + crate::shard::Reaches<M::Shard> + ?Sized, T: SqlType>(
+        &self,
+        db: &E,
+        col: Col<M, T>,
+    ) -> Result<Vec<T>> {
         self.project_async(db, col).await
     }
 
     /// [`Select::update`], awaited.
-    pub async fn update_async<E: AsyncExecutor + ?Sized>(&self, db: &E, set: Vec<Assign<M>>) -> Result<u64> {
+    pub async fn update_async<E: AsyncExecutor + crate::shard::Reaches<M::Shard> + ?Sized>(
+        &self,
+        db: &E,
+        set: Vec<Assign<M>>,
+    ) -> Result<u64> {
         match self.update_stmt::<E::Dialect>(&set)? {
             Some((sql, args)) => db.execute(&sql, &args).await,
             None => Ok(0),
@@ -196,25 +216,37 @@ impl<M: Model> Select<M> {
     }
 
     /// [`Select::delete`], awaited.
-    pub async fn delete_async<E: AsyncExecutor + ?Sized>(&self, db: &E) -> Result<u64> {
+    pub async fn delete_async<E: AsyncExecutor + crate::shard::Reaches<M::Shard> + ?Sized>(
+        &self,
+        db: &E,
+    ) -> Result<u64> {
         let (sql, args) = self.delete_stmt::<E::Dialect>(false)?;
         db.execute(&sql, &args).await
     }
 
     /// [`Select::delete_all`], awaited.
-    pub async fn delete_all_async<E: AsyncExecutor + ?Sized>(&self, db: &E) -> Result<u64> {
+    pub async fn delete_all_async<E: AsyncExecutor + crate::shard::Reaches<M::Shard> + ?Sized>(
+        &self,
+        db: &E,
+    ) -> Result<u64> {
         let (sql, args) = self.delete_stmt::<E::Dialect>(true)?;
         db.execute(&sql, &args).await
     }
 
     /// [`Select::force_delete`], awaited.
-    pub async fn force_delete_async<E: AsyncExecutor + ?Sized>(&self, db: &E) -> Result<u64> {
+    pub async fn force_delete_async<E: AsyncExecutor + crate::shard::Reaches<M::Shard> + ?Sized>(
+        &self,
+        db: &E,
+    ) -> Result<u64> {
         let (sql, args) = self.force_delete_stmt::<E::Dialect>()?;
         db.execute(&sql, &args).await
     }
 
     /// [`Select::restore`], awaited.
-    pub async fn restore_async<E: AsyncExecutor + ?Sized>(&self, db: &E) -> Result<u64> {
+    pub async fn restore_async<E: AsyncExecutor + crate::shard::Reaches<M::Shard> + ?Sized>(
+        &self,
+        db: &E,
+    ) -> Result<u64> {
         let (sql, args) = self.restore_stmt::<E::Dialect>()?;
         db.execute(&sql, &args).await
     }
@@ -223,40 +255,73 @@ impl<M: Model> Select<M> {
 /// [`Crud`](crate::Crud), awaited. Implemented for every [`Model`].
 pub trait AsyncCrud: Model {
     /// [`Crud::insert`](crate::Crud::insert), awaited.
-    async fn insert_async<E: AsyncExecutor + ?Sized>(&mut self, db: &E) -> Result<()>;
+    async fn insert_async<E: AsyncExecutor + crate::shard::Reaches<Self::Shard> + ?Sized>(
+        &mut self,
+        db: &E,
+    ) -> Result<()>;
 
     /// [`Crud::insert_many`](crate::Crud::insert_many), awaited.
-    async fn insert_many_async<E: AsyncExecutor + ?Sized>(rows: &mut [Self], db: &E) -> Result<()>;
+    async fn insert_many_async<E: AsyncExecutor + crate::shard::Reaches<Self::Shard> + ?Sized>(
+        rows: &mut [Self],
+        db: &E,
+    ) -> Result<()>;
 
     /// [`Crud::upsert`](crate::Crud::upsert), awaited.
-    async fn upsert_async<E: AsyncExecutor + ?Sized>(&mut self, db: &E, on: OnConflict<Self>) -> Result<bool>;
+    async fn upsert_async<E: AsyncExecutor + crate::shard::Reaches<Self::Shard> + ?Sized>(
+        &mut self,
+        db: &E,
+        on: OnConflict<Self>,
+    ) -> Result<bool>;
 
     /// [`Crud::update`](crate::Crud::update), awaited.
-    async fn update_async<E: AsyncExecutor + ?Sized>(&mut self, db: &E) -> Result<u64>;
+    async fn update_async<E: AsyncExecutor + crate::shard::Reaches<Self::Shard> + ?Sized>(
+        &mut self,
+        db: &E,
+    ) -> Result<u64>;
 
     /// [`Crud::update_columns`](crate::Crud::update_columns), awaited.
-    async fn update_columns_async<E: AsyncExecutor + ?Sized>(&mut self, db: &E, cols: &[AnyCol<Self>]) -> Result<u64>;
+    async fn update_columns_async<E: AsyncExecutor + crate::shard::Reaches<Self::Shard> + ?Sized>(
+        &mut self,
+        db: &E,
+        cols: &[AnyCol<Self>],
+    ) -> Result<u64>;
 
     /// [`Crud::delete`](crate::Crud::delete), awaited.
-    async fn delete_async<E: AsyncExecutor + ?Sized>(&self, db: &E) -> Result<u64>;
+    async fn delete_async<E: AsyncExecutor + crate::shard::Reaches<Self::Shard> + ?Sized>(&self, db: &E)
+        -> Result<u64>;
 
     /// [`Crud::force_delete`](crate::Crud::force_delete), awaited.
-    async fn force_delete_async<E: AsyncExecutor + ?Sized>(&self, db: &E) -> Result<u64>;
+    async fn force_delete_async<E: AsyncExecutor + crate::shard::Reaches<Self::Shard> + ?Sized>(
+        &self,
+        db: &E,
+    ) -> Result<u64>;
 
     /// [`Crud::restore`](crate::Crud::restore), awaited.
-    async fn restore_async<E: AsyncExecutor + ?Sized>(&self, db: &E) -> Result<u64>;
+    async fn restore_async<E: AsyncExecutor + crate::shard::Reaches<Self::Shard> + ?Sized>(
+        &self,
+        db: &E,
+    ) -> Result<u64>;
 
     /// [`Crud::find`](crate::Crud::find), awaited.
-    async fn find_async<E: AsyncExecutor + ?Sized, K: SqlType>(db: &E, key: K) -> Result<Option<Self>>;
+    async fn find_async<E: AsyncExecutor + crate::shard::Reaches<Self::Shard> + ?Sized, K: SqlType>(
+        db: &E,
+        key: K,
+    ) -> Result<Option<Self>>;
 
     /// [`Crud::get`](crate::Crud::get), awaited.
-    async fn get_async<E: AsyncExecutor + ?Sized, K: SqlType>(db: &E, key: K) -> Result<Self> {
+    async fn get_async<E: AsyncExecutor + crate::shard::Reaches<Self::Shard> + ?Sized, K: SqlType>(
+        db: &E,
+        key: K,
+    ) -> Result<Self> {
         Self::find_async(db, key).await?.ok_or(Error::NotFound)
     }
 }
 
 impl<M: Model> AsyncCrud for M {
-    async fn insert_async<E: AsyncExecutor + ?Sized>(&mut self, db: &E) -> Result<()> {
+    async fn insert_async<E: AsyncExecutor + crate::shard::Reaches<Self::Shard> + ?Sized>(
+        &mut self,
+        db: &E,
+    ) -> Result<()> {
         let h = hooks::<E>();
         self.__before_create(&h)?;
         let sql = insert_sql::<M, E::Dialect>(1);
@@ -270,7 +335,10 @@ impl<M: Model> AsyncCrud for M {
         self.__after_create(&h)
     }
 
-    async fn insert_many_async<E: AsyncExecutor + ?Sized>(rows: &mut [Self], db: &E) -> Result<()> {
+    async fn insert_many_async<E: AsyncExecutor + crate::shard::Reaches<Self::Shard> + ?Sized>(
+        rows: &mut [Self],
+        db: &E,
+    ) -> Result<()> {
         let h = hooks::<E>();
         for r in rows.iter_mut() {
             r.__before_create(&h)?;
@@ -291,7 +359,11 @@ impl<M: Model> AsyncCrud for M {
         Ok(())
     }
 
-    async fn upsert_async<E: AsyncExecutor + ?Sized>(&mut self, db: &E, on: OnConflict<Self>) -> Result<bool> {
+    async fn upsert_async<E: AsyncExecutor + crate::shard::Reaches<Self::Shard> + ?Sized>(
+        &mut self,
+        db: &E,
+        on: OnConflict<Self>,
+    ) -> Result<bool> {
         let h = hooks::<E>();
         let sql = crate::model::upsert_sql::<M, E::Dialect>(&on)?;
         self.__before_create(&h)?;
@@ -313,17 +385,27 @@ impl<M: Model> AsyncCrud for M {
         Ok(written)
     }
 
-    async fn update_async<E: AsyncExecutor + ?Sized>(&mut self, db: &E) -> Result<u64> {
+    async fn update_async<E: AsyncExecutor + crate::shard::Reaches<Self::Shard> + ?Sized>(
+        &mut self,
+        db: &E,
+    ) -> Result<u64> {
         let cols = update_indexes::<M>(None)?;
         update_by_key(self, db, &cols).await
     }
 
-    async fn update_columns_async<E: AsyncExecutor + ?Sized>(&mut self, db: &E, cols: &[AnyCol<Self>]) -> Result<u64> {
+    async fn update_columns_async<E: AsyncExecutor + crate::shard::Reaches<Self::Shard> + ?Sized>(
+        &mut self,
+        db: &E,
+        cols: &[AnyCol<Self>],
+    ) -> Result<u64> {
         let cols = update_indexes(Some(cols))?;
         update_by_key(self, db, &cols).await
     }
 
-    async fn delete_async<E: AsyncExecutor + ?Sized>(&self, db: &E) -> Result<u64> {
+    async fn delete_async<E: AsyncExecutor + crate::shard::Reaches<Self::Shard> + ?Sized>(
+        &self,
+        db: &E,
+    ) -> Result<u64> {
         let op = if M::TABLE.soft_delete().is_some() {
             ByKey::SoftDelete
         } else {
@@ -332,16 +414,25 @@ impl<M: Model> AsyncCrud for M {
         delete_by_key(self, db, op).await
     }
 
-    async fn force_delete_async<E: AsyncExecutor + ?Sized>(&self, db: &E) -> Result<u64> {
+    async fn force_delete_async<E: AsyncExecutor + crate::shard::Reaches<Self::Shard> + ?Sized>(
+        &self,
+        db: &E,
+    ) -> Result<u64> {
         delete_by_key(self, db, ByKey::Delete).await
     }
 
-    async fn restore_async<E: AsyncExecutor + ?Sized>(&self, db: &E) -> Result<u64> {
+    async fn restore_async<E: AsyncExecutor + crate::shard::Reaches<Self::Shard> + ?Sized>(
+        &self,
+        db: &E,
+    ) -> Result<u64> {
         let (sql, args) = by_key_stmt::<M, E::Dialect>(self, ByKey::Restore)?;
         db.execute(&sql, &args).await
     }
 
-    async fn find_async<E: AsyncExecutor + ?Sized, K: SqlType>(db: &E, key: K) -> Result<Option<Self>> {
+    async fn find_async<E: AsyncExecutor + crate::shard::Reaches<Self::Shard> + ?Sized, K: SqlType>(
+        db: &E,
+        key: K,
+    ) -> Result<Option<Self>> {
         let sql = find_sql::<M, E::Dialect>()?;
         let rows = db.query(&sql, &[key.to_value()]).await?;
         Ok(models::<M, E::Dialect>(rows)?.into_iter().next())
@@ -370,7 +461,10 @@ async fn delete_by_key<M: Model, E: AsyncExecutor + ?Sized>(m: &M, db: &E, op: B
 
 impl<M: Model> Tracked<M> {
     /// [`Tracked::save`], awaited.
-    pub async fn save_async<E: AsyncExecutor + ?Sized>(&mut self, db: &E) -> Result<u64> {
+    pub async fn save_async<E: AsyncExecutor + crate::shard::Reaches<M::Shard> + ?Sized>(
+        &mut self,
+        db: &E,
+    ) -> Result<u64> {
         if !self.is_dirty() {
             return Ok(0);
         }
@@ -393,7 +487,10 @@ impl Raw {
     }
 
     /// [`Raw::models`], awaited.
-    pub async fn models_async<M: Model, E: AsyncExecutor + ?Sized>(&self, db: &E) -> Result<Vec<M>> {
+    pub async fn models_async<M: Model, E: AsyncExecutor + crate::shard::Reaches<M::Shard> + ?Sized>(
+        &self,
+        db: &E,
+    ) -> Result<Vec<M>> {
         models::<M, E::Dialect>(self.query_async(db).await?)
     }
 

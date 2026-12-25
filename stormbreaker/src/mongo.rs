@@ -45,6 +45,10 @@
 //! - Transactions need a replica set or a mongos; a standalone server
 //!   refuses them.
 //!
+//! Only unsharded models run here: a model with a `#[storm(shard_key)]`
+//! field is a compile error, since MongoDB spreads data across nodes
+//! itself, and a [`Set`](crate::shard::Set) routes SQL executors only.
+//!
 //! Joins, grouping, unions, eager loading, upserts, row locks and
 //! `copy_from` are not lowered yet. Lifecycle hooks run with an executor
 //! that refuses SQL statements.
@@ -60,6 +64,7 @@ use crate::error::{ConstraintError, ConstraintKind, DecodeError, Error, Result};
 use crate::model::Model;
 use crate::query::{Assign, CmpOp, Columns, Deleted, Expr, Select};
 use crate::schema::{ColumnDef, ColumnType, TableDef};
+use crate::shard::Unsharded;
 use crate::value::{Row, SqlType, Value};
 
 /// How many documents one insert command carries.
@@ -374,7 +379,7 @@ fn key_of(t: &TableDef) -> Result<(usize, &'static ColumnDef)> {
     }
 }
 
-fn to_doc<M: Model>(m: &M) -> Result<D> {
+fn to_doc<M: Model<Shard = Unsharded>>(m: &M) -> Result<D> {
     let t = M::TABLE;
     key_of(t)?;
     let mut d = D::default();
@@ -384,7 +389,7 @@ fn to_doc<M: Model>(m: &M) -> Result<D> {
     Ok(d)
 }
 
-fn from_doc<M: Model>(doc: &Doc<'_>, cols: &[usize]) -> Result<Row> {
+fn from_doc<M: Model<Shard = Unsharded>>(doc: &Doc<'_>, cols: &[usize]) -> Result<Row> {
     let t = M::TABLE;
     let mut row = Vec::with_capacity(cols.len());
     for &i in cols {
@@ -473,7 +478,7 @@ fn lower(t: &TableDef, e: &Expr) -> Result<D> {
 }
 
 /// The query's filter with soft delete applied, as `mode` says.
-fn filter_of<M: Model>(q: &Select<M>, mode: Deleted) -> Result<D> {
+fn filter_of<M: Model<Shard = Unsharded>>(q: &Select<M>, mode: Deleted) -> Result<D> {
     let t = M::TABLE;
     if q.is_locking() {
         return Err(Error::Unsupported("row locks on MongoDB".into()));
@@ -499,7 +504,7 @@ fn filter_of<M: Model>(q: &Select<M>, mode: Deleted) -> Result<D> {
     })
 }
 
-fn sort_of<M: Model>(q: &Select<M>) -> D {
+fn sort_of<M: Model<Shard = Unsharded>>(q: &Select<M>) -> D {
     D(q.order_terms()
         .iter()
         .map(|(i, desc)| {
@@ -850,7 +855,7 @@ fn hooks() -> Offline<Postgres> {
     Offline::new()
 }
 
-fn all<M: Model, X: Docs>(x: &X, q: &Select<M>) -> Result<Vec<M>> {
+fn all<M: Model<Shard = Unsharded>, X: Docs>(x: &X, q: &Select<M>) -> Result<Vec<M>> {
     let rows = rows(x, q, &(0..M::TABLE.columns.len()).collect::<Vec<_>>())?;
     let h = hooks();
     let mut out = Vec::with_capacity(rows.len());
@@ -862,7 +867,7 @@ fn all<M: Model, X: Docs>(x: &X, q: &Select<M>) -> Result<Vec<M>> {
     Ok(out)
 }
 
-fn rows<M: Model, X: Docs>(x: &X, q: &Select<M>, cols: &[usize]) -> Result<Vec<Row>> {
+fn rows<M: Model<Shard = Unsharded>, X: Docs>(x: &X, q: &Select<M>, cols: &[usize]) -> Result<Vec<Row>> {
     let filter = filter_of(q, q.deleted_mode())?;
     let sort = sort_of(q);
     let all_columns = cols.len() == M::TABLE.columns.len();
@@ -900,7 +905,7 @@ fn rows<M: Model, X: Docs>(x: &X, q: &Select<M>, cols: &[usize]) -> Result<Vec<R
     Ok(out)
 }
 
-fn count<M: Model, X: Docs>(x: &X, q: &Select<M>) -> Result<i64> {
+fn count<M: Model<Shard = Unsharded>, X: Docs>(x: &X, q: &Select<M>) -> Result<i64> {
     let n = x.count(M::TABLE.name, &filter_of(q, q.deleted_mode())?)?;
     let (limit, offset) = q.page();
     let n = n.saturating_sub(offset.unwrap_or(0));
@@ -908,14 +913,14 @@ fn count<M: Model, X: Docs>(x: &X, q: &Select<M>) -> Result<i64> {
     i64::try_from(n).map_err(|_| Error::Unsupported("a count past i64::MAX".into()))
 }
 
-fn require_filter<M: Model>(q: &Select<M>, what: &str) -> Result<()> {
+fn require_filter<M: Model<Shard = Unsharded>>(q: &Select<M>, what: &str) -> Result<()> {
     if q.filter_expr().is_none() {
         return Err(Error::Unsupported(format!("{what} with no filter")));
     }
     Ok(())
 }
 
-fn set_doc<M: Model>(set: &[(usize, B)]) -> B {
+fn set_doc<M: Model<Shard = Unsharded>>(set: &[(usize, B)]) -> B {
     B::Doc(D::one(
         "$set",
         B::Doc(D(set
@@ -925,7 +930,7 @@ fn set_doc<M: Model>(set: &[(usize, B)]) -> B {
     ))
 }
 
-fn update_where<M: Model, X: Docs>(x: &X, q: &Select<M>, set: &[Assign<M>]) -> Result<u64> {
+fn update_where<M: Model<Shard = Unsharded>, X: Docs>(x: &X, q: &Select<M>, set: &[Assign<M>]) -> Result<u64> {
     require_filter(q, "UPDATE")?;
     if set.is_empty() {
         return Ok(0);
@@ -951,7 +956,7 @@ fn stamp_now(c: &ColumnDef) -> B {
     ))])
 }
 
-fn delete_where<M: Model, X: Docs>(x: &X, q: &Select<M>, all: bool, force: bool) -> Result<u64> {
+fn delete_where<M: Model<Shard = Unsharded>, X: Docs>(x: &X, q: &Select<M>, all: bool, force: bool) -> Result<u64> {
     if !all {
         require_filter(q, "DELETE")?;
     }
@@ -961,7 +966,7 @@ fn delete_where<M: Model, X: Docs>(x: &X, q: &Select<M>, all: bool, force: bool)
     }
 }
 
-fn restore_where<M: Model, X: Docs>(x: &X, q: &Select<M>) -> Result<u64> {
+fn restore_where<M: Model<Shard = Unsharded>, X: Docs>(x: &X, q: &Select<M>) -> Result<u64> {
     let c = M::TABLE
         .soft_delete()
         .ok_or_else(|| Error::Unsupported(format!("{} has no soft_delete column", M::TABLE.name)))?;
@@ -972,12 +977,12 @@ fn restore_where<M: Model, X: Docs>(x: &X, q: &Select<M>) -> Result<u64> {
     )
 }
 
-fn by_key<M: Model>(m: &M) -> Result<D> {
+fn by_key<M: Model<Shard = Unsharded>>(m: &M) -> Result<D> {
     let (ki, _) = key_of(M::TABLE)?;
     Ok(D::one("_id", to_b(&m.to_values().swap_remove(ki))?))
 }
 
-fn insert<M: Model, X: Docs>(x: &X, rows: &mut [M]) -> Result<()> {
+fn insert<M: Model<Shard = Unsharded>, X: Docs>(x: &X, rows: &mut [M]) -> Result<()> {
     let h = hooks();
     for r in rows.iter_mut() {
         r.__before_create(&h)?;
@@ -992,7 +997,7 @@ fn insert<M: Model, X: Docs>(x: &X, rows: &mut [M]) -> Result<()> {
     Ok(())
 }
 
-fn find<M: Model, X: Docs>(x: &X, key: Value) -> Result<Option<M>> {
+fn find<M: Model<Shard = Unsharded>, X: Docs>(x: &X, key: Value) -> Result<Option<M>> {
     let t = M::TABLE;
     key_of(t)?;
     let mut filter = D::one("_id", to_b(&key)?);
@@ -1022,7 +1027,7 @@ fn find<M: Model, X: Docs>(x: &X, key: Value) -> Result<Option<M>> {
     Ok(found)
 }
 
-fn update_row<M: Model, X: Docs>(x: &X, m: &mut M, cols: Option<&[usize]>) -> Result<u64> {
+fn update_row<M: Model<Shard = Unsharded>, X: Docs>(x: &X, m: &mut M, cols: Option<&[usize]>) -> Result<u64> {
     let (ki, _) = key_of(M::TABLE)?;
     let h = hooks();
     m.__before_update(&h)?;
@@ -1044,7 +1049,7 @@ fn update_row<M: Model, X: Docs>(x: &X, m: &mut M, cols: Option<&[usize]>) -> Re
     Ok(n)
 }
 
-fn delete_row<M: Model, X: Docs>(x: &X, m: &M, force: bool) -> Result<u64> {
+fn delete_row<M: Model<Shard = Unsharded>, X: Docs>(x: &X, m: &M, force: bool) -> Result<u64> {
     let h = hooks();
     let filter = by_key(m)?;
     m.__before_delete(&h)?;
@@ -1056,7 +1061,7 @@ fn delete_row<M: Model, X: Docs>(x: &X, m: &M, force: bool) -> Result<u64> {
     Ok(n)
 }
 
-fn restore_row<M: Model, X: Docs>(x: &X, m: &M) -> Result<u64> {
+fn restore_row<M: Model<Shard = Unsharded>, X: Docs>(x: &X, m: &M) -> Result<u64> {
     let c = M::TABLE
         .soft_delete()
         .ok_or_else(|| Error::Unsupported(format!("{} has no soft_delete column", M::TABLE.name)))?;
@@ -1070,27 +1075,31 @@ fn restore_row<M: Model, X: Docs>(x: &X, m: &M) -> Result<u64> {
 macro_rules! ops {
     () => {
         /// Every matching document, as models: [`Select::all`].
-        pub fn all<M: Model>(&self, q: &Select<M>) -> Result<Vec<M>> {
+        pub fn all<M: Model<Shard = Unsharded>>(&self, q: &Select<M>) -> Result<Vec<M>> {
             all(self, q)
         }
 
         /// The first matching document: [`Select::first`].
-        pub fn first<M: Model>(&self, q: &Select<M>) -> Result<Option<M>> {
+        pub fn first<M: Model<Shard = Unsharded>>(&self, q: &Select<M>) -> Result<Option<M>> {
             Ok(all(self, &q.first_query())?.into_iter().next())
         }
 
         /// How many documents match: [`Select::count`].
-        pub fn count<M: Model>(&self, q: &Select<M>) -> Result<i64> {
+        pub fn count<M: Model<Shard = Unsharded>>(&self, q: &Select<M>) -> Result<i64> {
             count(self, q)
         }
 
         /// Whether any document matches: [`Select::exists`].
-        pub fn exists<M: Model>(&self, q: &Select<M>) -> Result<bool> {
+        pub fn exists<M: Model<Shard = Unsharded>>(&self, q: &Select<M>) -> Result<bool> {
             Ok(!rows(self, &q.first_query(), &[0])?.is_empty())
         }
 
         /// Only the given fields of each match: [`Select::project`].
-        pub fn project<M: Model, C: Columns<M>>(&self, q: &Select<M>, cols: C) -> Result<Vec<C::Out>> {
+        pub fn project<M: Model<Shard = Unsharded>, C: Columns<M>>(
+            &self,
+            q: &Select<M>,
+            cols: C,
+        ) -> Result<Vec<C::Out>> {
             rows(self, q, &cols.indexes())?
                 .into_iter()
                 .map(C::decode)
@@ -1098,83 +1107,87 @@ macro_rules! ops {
         }
 
         /// One field of each match: [`Select::pluck`].
-        pub fn pluck<M: Model, T: SqlType>(&self, q: &Select<M>, col: crate::Col<M, T>) -> Result<Vec<T>> {
+        pub fn pluck<M: Model<Shard = Unsharded>, T: SqlType>(
+            &self,
+            q: &Select<M>,
+            col: crate::Col<M, T>,
+        ) -> Result<Vec<T>> {
             self.project(q, col)
         }
 
         /// Sets fields on the matching documents: [`Select::update`].
         /// Returns how many matched.
-        pub fn update<M: Model>(&self, q: &Select<M>, set: Vec<Assign<M>>) -> Result<u64> {
+        pub fn update<M: Model<Shard = Unsharded>>(&self, q: &Select<M>, set: Vec<Assign<M>>) -> Result<u64> {
             update_where(self, q, &set)
         }
 
         /// Deletes the matching documents, or marks them deleted:
         /// [`Select::delete`]. Refuses a query with no filter.
-        pub fn delete<M: Model>(&self, q: &Select<M>) -> Result<u64> {
+        pub fn delete<M: Model<Shard = Unsharded>>(&self, q: &Select<M>) -> Result<u64> {
             delete_where(self, q, false, false)
         }
 
         /// [`Select::delete_all`].
-        pub fn delete_all<M: Model>(&self, q: &Select<M>) -> Result<u64> {
+        pub fn delete_all<M: Model<Shard = Unsharded>>(&self, q: &Select<M>) -> Result<u64> {
             delete_where(self, q, true, false)
         }
 
         /// [`Select::force_delete`].
-        pub fn force_delete<M: Model>(&self, q: &Select<M>) -> Result<u64> {
+        pub fn force_delete<M: Model<Shard = Unsharded>>(&self, q: &Select<M>) -> Result<u64> {
             delete_where(self, q, false, true)
         }
 
         /// [`Select::restore`].
-        pub fn restore<M: Model>(&self, q: &Select<M>) -> Result<u64> {
+        pub fn restore<M: Model<Shard = Unsharded>>(&self, q: &Select<M>) -> Result<u64> {
             restore_where(self, q)
         }
 
         /// Inserts the document: [`Crud::insert`](crate::Crud::insert).
-        pub fn insert<M: Model>(&self, m: &mut M) -> Result<()> {
+        pub fn insert<M: Model<Shard = Unsharded>>(&self, m: &mut M) -> Result<()> {
             insert(self, std::slice::from_mut(m))
         }
 
         /// Inserts documents, a thousand to a command.
-        pub fn insert_many<M: Model>(&self, rows: &mut [M]) -> Result<()> {
+        pub fn insert_many<M: Model<Shard = Unsharded>>(&self, rows: &mut [M]) -> Result<()> {
             insert(self, rows)
         }
 
         /// The document with this key: [`Crud::find`](crate::Crud::find).
-        pub fn find<M: Model, K: SqlType>(&self, key: K) -> Result<Option<M>> {
+        pub fn find<M: Model<Shard = Unsharded>, K: SqlType>(&self, key: K) -> Result<Option<M>> {
             find(self, key.to_value())
         }
 
         /// The document with this key, or [`Error::NotFound`].
-        pub fn get<M: Model, K: SqlType>(&self, key: K) -> Result<M> {
+        pub fn get<M: Model<Shard = Unsharded>, K: SqlType>(&self, key: K) -> Result<M> {
             find(self, key.to_value())?.ok_or(Error::NotFound)
         }
 
         /// Writes every field of the document with this key:
         /// [`Crud::update`](crate::Crud::update).
-        pub fn update_row<M: Model>(&self, m: &mut M) -> Result<u64> {
+        pub fn update_row<M: Model<Shard = Unsharded>>(&self, m: &mut M) -> Result<u64> {
             update_row(self, m, None)
         }
 
         /// Writes only the named fields:
         /// [`Crud::update_columns`](crate::Crud::update_columns).
-        pub fn update_columns<M: Model>(&self, m: &mut M, cols: &[crate::AnyCol<M>]) -> Result<u64> {
+        pub fn update_columns<M: Model<Shard = Unsharded>>(&self, m: &mut M, cols: &[crate::AnyCol<M>]) -> Result<u64> {
             let idx: Vec<usize> = cols.iter().map(|c| c.index).collect();
             update_row(self, m, Some(&idx))
         }
 
         /// Deletes the document, or marks it deleted:
         /// [`Crud::delete`](crate::Crud::delete).
-        pub fn delete_row<M: Model>(&self, m: &M) -> Result<u64> {
+        pub fn delete_row<M: Model<Shard = Unsharded>>(&self, m: &M) -> Result<u64> {
             delete_row(self, m, false)
         }
 
         /// Removes the document for good.
-        pub fn force_delete_row<M: Model>(&self, m: &M) -> Result<u64> {
+        pub fn force_delete_row<M: Model<Shard = Unsharded>>(&self, m: &M) -> Result<u64> {
             delete_row(self, m, true)
         }
 
         /// Clears the document's soft-delete marker.
-        pub fn restore_row<M: Model>(&self, m: &M) -> Result<u64> {
+        pub fn restore_row<M: Model<Shard = Unsharded>>(&self, m: &M) -> Result<u64> {
             restore_row(self, m)
         }
     };

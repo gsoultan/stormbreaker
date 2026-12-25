@@ -167,9 +167,19 @@ Checked against storm `main` at `ad7b640`. storm's `DIALECTS.md` ("Cassandra and
 - [x] Tested against ScyllaDB 6.2 and Cassandra 5.0, both in CI.
 - [ ] Joins, grouping, unions, eager loading, recursive reads, versioned updates and the async API, which storm has.
 
-### Phase 5 — still to come
+### Phase 6a — sharding, with the shard key in the type
 
-- Sharding with the shard key in the type.
+Checked against storm `main` at `ad7b640`. storm's `runtime/shard` and `docs/API.md` §8c are the reference.
+
+- [x] `#[storm(shard_key)]` on one field (text, integer or UUID; never nullable) makes the model `Sharded` and implements `ShardKeyed` (`SHARD_COLUMN`, `shard_key()`), storm's `ShardKeyOf`.
+- [x] Every query, CRUD call, relation loader, join and `Raw::models` on a sharded model needs an executor that `Reaches<Sharded>`: a `Bound` or `BoundTx`. A pool is a compile error with a message that says how to route. Unsharded models run anywhere, a `Bound` included. A relation from an unsharded model into a sharded one needs a `Bound` too.
+- [x] `Set` over any executors: `for_key`, `for_row`, `for_id`, `locate`, `each` (serial, no fan-out), `begin`/`transaction` on one shard, `begin_async`. `Bound::pin` for a test or a single database.
+- [x] Locators `Jump`, `Modulo` and `Table`, with storm's FNV-1a hash and jump arithmetic, checked against placements computed by storm's Go code.
+- [x] MongoDB and Cassandra take unsharded models only (compile error otherwise): they spread data across nodes themselves.
+- [ ] storm's `shard.Unit` (a unit of work refused across shards) has no counterpart, since stormbreaker has no unit of work; a `BoundTx` is one shard by construction. Two sharded models in one relation are not yet checked for sharing a shard key.
+
+### Phase 6 — still to come
+
 - CLI: `stormbreaker import` (database → model source), `diff`, `verify`, `ddl`.
 - Benchmarks against sqlx, diesel and sea-orm, measured the way storm's `bench/` measures against pgx, sqlc and ent.
 

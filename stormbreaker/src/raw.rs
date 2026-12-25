@@ -68,7 +68,7 @@ impl Raw {
     /// Runs the statement and decodes each row as model `M`. The statement
     /// must select every column of the model, in declaration order. Runs
     /// `after_find` on each.
-    pub fn models<M: Model, E: Executor + ?Sized>(&self, db: &E) -> Result<Vec<M>> {
+    pub fn models<M: Model, E: Executor + crate::shard::Reaches<M::Shard> + ?Sized>(&self, db: &E) -> Result<Vec<M>> {
         let mut out = self
             .query(db)?
             .into_iter()

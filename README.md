@@ -295,6 +295,33 @@ documents only. Timestamps are kept to the millisecond. CHECK constraints,
 full-text search, `not`, joins, grouping and eager loading are refused or
 not lowered yet. Transactions need a replica set.
 
+### Sharding
+
+Mark the column that decides which database a row lives in, and the
+model's queries stop compiling against a plain pool:
+
+```rust
+#[derive(Model)]
+struct Order {
+    #[storm(primary_key)]
+    id: Uuid,
+    #[storm(shard_key)]
+    tenant_id: Uuid,
+    total: i64,
+}
+
+let shards = Set::new(Jump(4), vec![db0, db1, db2, db3])?;
+let db = shards.for_key(&Key::from(tenant_id))?; // or shards.for_row(&order)?
+let open = Order::query().filter(Order::TOTAL.gt(0)).all(&db)?;
+// Order::query().all(&db0) does not compile: a pool is not a shard.
+shards.transaction(&Key::from(tenant_id), |tx| order.insert(tx))?; // one shard
+```
+
+`Jump` (consistent hash), `Modulo` and `Table` (an explicit tenant lookup)
+place keys exactly as storm does, so a tenant lands on the same shard from
+Go and Rust. There is no fan-out and no cross-shard transaction:
+`Set::each` hands you each shard, and combining is yours.
+
 ### Cassandra and ScyllaDB
 
 `cql::CqlDb` runs the same models and typed queries against Cassandra 3+
