@@ -475,6 +475,106 @@ fn measure(case: &'static str, lib: &'static str, samples: usize, sample: Durati
     }
 }
 
+/// [`measure`] for an async call, run inside one kinetio runtime so the
+/// pool's connections stay on the core that opened them.
+async fn measure_async<F, Fut>(
+    case: &'static str,
+    lib: &'static str,
+    samples: usize,
+    sample: Duration,
+    mut f: F,
+) -> Line
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let mut i = 0usize;
+    for _ in 0..50 {
+        f(i).await;
+        i += 1;
+    }
+    let mut n = 1usize;
+    loop {
+        let t = Instant::now();
+        for _ in 0..n {
+            f(i).await;
+            i += 1;
+        }
+        let took = t.elapsed();
+        if took >= sample / 4 {
+            n = ((n as f64) * sample.as_secs_f64() / took.as_secs_f64()).max(1.0) as usize;
+            break;
+        }
+        n *= 2;
+    }
+    let (a0, b0) = (ALLOCS.load(Relaxed), BYTES.load(Relaxed));
+    let mut per = Vec::with_capacity(samples);
+    for _ in 0..samples {
+        let t = Instant::now();
+        for _ in 0..n {
+            f(i).await;
+            i += 1;
+        }
+        per.push(t.elapsed() / n as u32);
+    }
+    let calls = (samples * n) as f64;
+    let allocs = (ALLOCS.load(Relaxed) - a0) as f64 / calls;
+    let bytes = (BYTES.load(Relaxed) - b0) as f64 / calls;
+    per.sort();
+    Line {
+        case,
+        lib,
+        median: per[per.len() / 2],
+        lo: per[0],
+        hi: per[per.len() - 1],
+        allocs,
+        bytes,
+    }
+}
+
+/// stormbreaker's async API on dbio's kinetio runtime: the same three
+/// queries, checked against the blocking API's rows first.
+mod sb_async {
+    use super::*;
+    use sb::User;
+    use stormbreaker::aio::AsyncCrud;
+    use stormbreaker::driver::postgres::AsyncPgDb;
+    use stormbreaker::prelude::*;
+
+    pub async fn get(db: &AsyncPgDb, id: Uuid) -> Vec<Uuid> {
+        vec![User::get_async(db, id).await.unwrap().id]
+    }
+
+    pub async fn scan(db: &AsyncPgDb) -> Vec<Uuid> {
+        let rows = User::query()
+            .filter(User::STATUS.eq("active"))
+            .order_by(User::CREATED_AT.desc())
+            .order_by(User::ID.asc())
+            .limit(1000)
+            .all_async(db)
+            .await
+            .unwrap();
+        rows.into_iter().map(|u| u.id).collect()
+    }
+
+    pub async fn dynamic6(db: &AsyncPgDb) -> Vec<Uuid> {
+        let rows = User::query()
+            .filter(User::ORG_ID.eq(org_id(3)))
+            .filter(User::EMAIL.eq("user000003@corp.com"))
+            .filter(User::NAME.like("User %"))
+            .filter(User::AGE.ge(21))
+            .filter(User::STATUS.eq("active"))
+            .filter(User::CREATED_AT.ge(since()))
+            .order_by(User::CREATED_AT.desc())
+            .order_by(User::ID.asc())
+            .limit(50)
+            .all_async(db)
+            .await
+            .unwrap();
+        rows.into_iter().map(|u| u.id).collect()
+    }
+}
+
 fn fmt_dur(d: Duration) -> String {
     let ns = d.as_nanos() as f64;
     if ns >= 1e6 {
@@ -600,6 +700,73 @@ fn main() {
             continue;
         }
         let l = measure(case, lib, samples, sample, &mut f);
+        println!(
+            "| {} | {} | {} | {} – {} | {:.0} | {:.0} |",
+            l.case,
+            l.lib,
+            fmt_dur(l.median),
+            fmt_dur(l.lo),
+            fmt_dur(l.hi),
+            l.allocs,
+            l.bytes
+        );
+    }
+
+    // The async API, all three queries in one kinetio runtime.
+    let want = (gets[0].clone(), scans[0].clone(), dyns[0].clone());
+    let wanted = |case: &str| {
+        ["get", "scan1000", "dynamic6"].contains(&case)
+            && (only.is_empty()
+                || only
+                    .iter()
+                    .any(|o| case.contains(o.as_str()) || "stormbreaker async".contains(o.as_str())))
+    };
+    let run = [wanted("get"), wanted("scan1000"), wanted("dynamic6")];
+    let url2 = url.clone();
+    let lines = kinetio::block_on(async move {
+        let db = stormbreaker::driver::postgres::AsyncPgDb::connect(&url2)
+            .await
+            .expect("connect async");
+        assert_eq!(
+            sb_async::get(&db, probe).await,
+            want.0,
+            "get: async read different rows"
+        );
+        assert_eq!(sb_async::scan(&db).await, want.1, "scan1000: async read different rows");
+        assert_eq!(
+            sb_async::dynamic6(&db).await,
+            want.2,
+            "dynamic6: async read different rows"
+        );
+        let db = &db;
+        let mut lines = Vec::new();
+        if run[0] {
+            lines.push(
+                measure_async("get", "stormbreaker async", samples, sample, |i| async move {
+                    drop(sb_async::get(db, user_id(i % USERS)).await)
+                })
+                .await,
+            );
+        }
+        if run[1] {
+            lines.push(
+                measure_async("scan1000", "stormbreaker async", samples, sample, |_| async move {
+                    drop(sb_async::scan(db).await)
+                })
+                .await,
+            );
+        }
+        if run[2] {
+            lines.push(
+                measure_async("dynamic6", "stormbreaker async", samples, sample, |_| async move {
+                    drop(sb_async::dynamic6(db).await)
+                })
+                .await,
+            );
+        }
+        lines
+    });
+    for l in lines {
         println!(
             "| {} | {} | {} | {} – {} | {:.0} | {:.0} |",
             l.case,

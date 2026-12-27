@@ -410,7 +410,7 @@ mod kinetio {
     use dbio_mysql::kinetio::{Conn, Pool, PooledConn};
     use dbio_mysql::{PoolConfig, ToSql};
 
-    use super::{ended, map_err, params, pool_err, read_row};
+    use super::{ended, map_err, params, pool_err, read_col, read_row};
     use crate::aio::{AsyncDatabase, AsyncExecutor, AsyncTransaction};
     use crate::dialect::MySql;
     use crate::error::{Error, Result};
@@ -467,6 +467,11 @@ mod kinetio {
         async fn query(&self, sql: &str, args: &[Value]) -> Result<Vec<Row>> {
             let mut conn = self.pool.get().await.map_err(pool_err)?;
             query(&mut conn, sql, args).await
+        }
+
+        async fn query_each(&self, sql: &str, args: &[Value], f: &mut crate::RowFn<'_>) -> Result<()> {
+            let mut conn = self.pool.get().await.map_err(pool_err)?;
+            query_each(&mut conn, sql, args, f).await
         }
 
         async fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {
@@ -533,6 +538,13 @@ mod kinetio {
             out
         }
 
+        async fn query_each(&self, sql: &str, args: &[Value], f: &mut crate::RowFn<'_>) -> Result<()> {
+            let mut conn = self.take()?;
+            let out = query_each(&mut conn, sql, args, f).await;
+            self.put(conn);
+            out
+        }
+
         async fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {
             let mut conn = self.take()?;
             let out = execute(&mut conn, sql, args).await;
@@ -567,6 +579,18 @@ mod kinetio {
             out.push(read_row(&row)?);
         }
         Ok(out)
+    }
+
+    /// [`query`], handing each row to `f` as it arrives instead of collecting.
+    async fn query_each(conn: &mut Conn, sql: &str, args: &[Value], f: &mut crate::RowFn<'_>) -> Result<()> {
+        let ps = params(args);
+        let refs: Vec<&(dyn ToSql + Sync)> = ps.iter().map(|a| a as &(dyn ToSql + Sync)).collect();
+        let mut rows = conn.query(sql, &refs).await.map_err(map_err)?;
+        while let Some(row) = rows.next().await.map_err(map_err)? {
+            let n = row.columns().len();
+            f(&mut (0..n).map(|i| read_col(&row, i)))?;
+        }
+        Ok(())
     }
 
     async fn execute(conn: &mut Conn, sql: &str, args: &[Value]) -> Result<u64> {
