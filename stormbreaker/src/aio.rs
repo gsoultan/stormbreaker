@@ -47,7 +47,7 @@ use crate::model::{
     by_key_stmt, find_sql, has_generated_key, insert_args, insert_chunk, insert_sql, set_keys, update_indexes,
     update_stmt, ByKey, Model, OnConflict, Tracked,
 };
-use crate::query::{scalar_count, AnyCol, Assign, Col, Columns, Select};
+use crate::query::{count_pair, scalar_count, AnyCol, Assign, Col, Columns, Select};
 use crate::raw::{FromRow, Raw};
 use crate::value::{Row, SqlType, Value};
 
@@ -210,6 +210,17 @@ impl<M: Model> Select<M> {
     ) -> Result<bool> {
         let (sql, args) = self.exists_stmt::<E::Dialect>()?;
         Ok(!db.query(&sql, &args).await?.is_empty())
+    }
+
+    /// [`Select::count_by`], awaited: how many matching rows hold each
+    /// value of `col`.
+    pub async fn count_by_async<E: AsyncExecutor + crate::shard::Reaches<M::Shard> + ?Sized, T: SqlType>(
+        &self,
+        db: &E,
+        col: Col<M, T>,
+    ) -> Result<Vec<(T, i64)>> {
+        let (sql, args) = self.count_by_stmt::<E::Dialect, T>(col)?;
+        db.query(&sql, &args).await?.into_iter().map(count_pair).collect()
     }
 
     /// [`Select::project`], awaited.
