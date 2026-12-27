@@ -189,6 +189,26 @@ impl SqlType for String {
     }
 }
 
+/// A full-text document column: `tsvector` on PostgreSQL. Its text is the
+/// document as PostgreSQL prints it (`'word':1 'other':2`). Usually a
+/// generated column, `#[storm(generated = "to_tsvector('english', body)")]`,
+/// which the database fills and inserts leave out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TsVector(pub String);
+
+impl SqlType for TsVector {
+    const COLUMN_TYPE: ColumnType = ColumnType::TsVector;
+    fn to_value(&self) -> Value {
+        Value::Text(self.0.clone())
+    }
+    fn from_value(v: Value) -> Result<Self, DecodeError> {
+        match v {
+            Value::Text(s) => Ok(TsVector(s)),
+            other => Err(DecodeError::new("tsvector", &other)),
+        }
+    }
+}
+
 impl SqlType for Vec<u8> {
     const COLUMN_TYPE: ColumnType = ColumnType::Bytes;
     fn to_value(&self) -> Value {

@@ -93,6 +93,34 @@ fn tsvector_column(def: &str) -> Option<String> {
 }
 
 /// `content='x'` from an FTS5 declaration.
+/// The expression of generated column `column` in SQLite's CREATE TABLE
+/// `sql`: what follows `AS` up to its closing parenthesis. Empty when it
+/// cannot be found, which a diff reads as "generated, expression unknown".
+fn sqlite_generated(sql: &str, column: &str) -> String {
+    let upper = sql.to_ascii_uppercase();
+    let quoted = format!("\"{}\"", column.to_ascii_uppercase());
+    let Some(at) = upper.find(&quoted).or_else(|| upper.find(&column.to_ascii_uppercase())) else {
+        return String::new();
+    };
+    let Some(as_at) = upper[at..].find(" AS (").map(|i| at + i + 4) else {
+        return String::new();
+    };
+    let mut depth = 0usize;
+    for (i, ch) in sql[as_at..].char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return sql[as_at + 1..as_at + i].trim().to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+    String::new()
+}
+
 fn fts5_option<'a>(sql: &'a str, key: &str) -> Option<&'a str> {
     let at = sql.find(&format!("{key}='"))? + key.len() + 2;
     let end = sql[at..].find('\'')?;
@@ -135,7 +163,7 @@ impl Introspect for Sqlite {
         for name in names {
             let arg = [Value::Text(name.clone())];
             let cols = db.query(
-                "SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?1) ORDER BY cid",
+                "SELECT name, type, \"notnull\", dflt_value, pk, hidden FROM pragma_table_xinfo(?1) ORDER BY cid",
                 &arg,
             )?;
             // Whether the table was declared AUTOINCREMENT, which is the
@@ -159,8 +187,16 @@ impl Introspect for Sqlite {
                 let notnull = int(next()?)? != 0;
                 let default = opt_text(next()?)?;
                 let pk = int(next()?)? != 0;
+                // 2 and 3: a virtual or stored generated column; 1 is a
+                // virtual table's hidden column, which a model never has.
+                let hidden = int(next()?)?;
+                if hidden == 1 {
+                    continue;
+                }
+                let generated = (hidden >= 2).then(|| sqlite_generated(&create_sql, &cname));
                 let auto = pk && ty.eq_ignore_ascii_case("INTEGER") && create.contains("AUTOINCREMENT");
                 columns.push(Column {
+                    generated,
                     name: cname,
                     ty: None,
                     type_name: Sqlite::normalize_type(&ty, None),
@@ -189,19 +225,17 @@ impl Introspect for Sqlite {
                     continue;
                 }
                 let icols = db.query(
-                    "SELECT name FROM pragma_index_info(?1) ORDER BY seqno",
+                    "SELECT name, \"desc\" FROM pragma_index_xinfo(?1) WHERE key = 1 ORDER BY seqno",
                     &[Value::Text(iname.clone())],
                 )?;
-                let columns = icols
-                    .into_iter()
-                    .map(|r| {
-                        text(
-                            r.into_iter()
-                                .next()
-                                .unwrap_or(Value::Null(crate::schema::ColumnType::Text)),
-                        )
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                let mut columns = Vec::new();
+                let mut descending = Vec::new();
+                for r in icols {
+                    let mut it = r.into_iter();
+                    let mut next = || it.next().ok_or_else(|| Error::Unsupported("short pragma row".into()));
+                    columns.push(text(next()?)?);
+                    descending.push(int(next()?)? != 0);
+                }
                 let predicate = if partial {
                     // SQLite keeps no parsed predicate; read it back from
                     // the statement that created the index.
@@ -222,13 +256,17 @@ impl Introspect for Sqlite {
                 } else {
                     None
                 };
-                indexes.push(Index {
+                let mut index = Index {
                     name: iname,
                     columns,
                     unique,
                     predicate,
                     full_text: false,
-                });
+                    using: None,
+                    descending,
+                };
+                index.normalize_order();
+                indexes.push(index);
             }
             for (iname, _, col) in fts.iter().filter(|(_, t, _)| *t == name) {
                 indexes.push(Index {
@@ -237,6 +275,8 @@ impl Introspect for Sqlite {
                     unique: false,
                     predicate: None,
                     full_text: true,
+                    using: None,
+                    descending: Vec::new(),
                 });
             }
             indexes.sort_by(|a, b| a.name.cmp(&b.name));
@@ -329,7 +369,8 @@ impl Introspect for Postgres {
                                   ON k.constraint_name = tc.constraint_name AND k.table_schema = tc.table_schema \
                                  AND k.table_name = tc.table_name \
                                 WHERE tc.constraint_type = 'PRIMARY KEY' AND tc.table_schema = c.table_schema \
-                                  AND tc.table_name = c.table_name AND k.column_name = c.column_name) \
+                                  AND tc.table_name = c.table_name AND k.column_name = c.column_name), \
+                        CASE WHEN c.is_generated = 'ALWAYS' THEN c.generation_expression::text END \
                  FROM information_schema.columns c \
                  WHERE c.table_schema = current_schema() \
                  ORDER BY c.table_name, c.ordinal_position",
@@ -349,8 +390,11 @@ impl Introspect for Postgres {
             let default = opt_text(next()?)?;
             let identity = text(next()?)? == "YES";
             let pk = bool::from_value(next()?)?;
+            let generated = opt_text(next()?)?;
             if let Some(t) = out.iter_mut().find(|t| t.name == table) {
                 t.columns.push(Column {
+                    // PostgreSQL reports no default for a generated column.
+                    generated,
                     name,
                     ty: None,
                     type_name: Postgres::normalize_type(&ty, len),
@@ -364,9 +408,11 @@ impl Introspect for Postgres {
         }
         let idx = db.query(
             "SELECT tc.relname::text, ic.relname::text, ix.indisunique, a.attname::text, \
-                        pg_get_expr(ix.indpred, ix.indrelid) \
+                        pg_get_expr(ix.indpred, ix.indrelid), am.amname::text, \
+                        (ix.indoption::int2[])[k.ord - 1] & 1 = 1 \
                  FROM pg_index ix \
                  JOIN pg_class ic ON ic.oid = ix.indexrelid \
+                 JOIN pg_am am ON am.oid = ic.relam \
                  JOIN pg_class tc ON tc.oid = ix.indrelid \
                  JOIN pg_namespace n ON n.oid = tc.relnamespace \
                  CROSS JOIN LATERAL unnest(ix.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) \
@@ -386,17 +432,29 @@ impl Introspect for Postgres {
             let unique = bool::from_value(next()?)?;
             let col = text(next()?)?;
             let predicate = opt_text(next()?)?;
+            let method = text(next()?)?;
+            let desc = bool::from_value(next()?)?;
             if let Some(t) = out.iter_mut().find(|t| t.name == table) {
                 match t.indexes.iter_mut().find(|i| i.name == iname) {
-                    Some(i) => i.columns.push(col),
+                    Some(i) => {
+                        i.columns.push(col);
+                        i.descending.push(desc);
+                    }
                     None => t.indexes.push(Index {
                         name: iname,
                         columns: vec![col],
                         unique,
                         predicate,
                         full_text: false,
+                        using: (method != "btree").then_some(method),
+                        descending: vec![desc],
                     }),
                 }
+            }
+        }
+        for t in &mut out {
+            for i in &mut t.indexes {
+                i.normalize_order();
             }
         }
         // Expression indexes, which the query above leaves out: a full-text
@@ -430,6 +488,8 @@ impl Introspect for Postgres {
                     unique: false,
                     predicate: None,
                     full_text: true,
+                    using: None,
+                    descending: Vec::new(),
                 });
             }
         }
@@ -632,8 +692,11 @@ impl Introspect for MySql {
                 live.push((table, name, generated));
                 continue;
             }
+            let generated = (extra.contains("stored generated") || extra.contains("virtual generated"))
+                .then(|| unescape(&generated));
             if let Some(t) = out.iter_mut().find(|t| t.name == table) {
                 t.columns.push(Column {
+                    generated,
                     name,
                     ty: None,
                     type_name: MySql::normalize_type(&ty, len),
@@ -686,7 +749,7 @@ impl Introspect for MySql {
             }
         }
         for r in db.query(
-            "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME, INDEX_TYPE \
+            "SELECT TABLE_NAME, INDEX_NAME, NON_UNIQUE, COLUMN_NAME, INDEX_TYPE, COLLATION \
              FROM information_schema.STATISTICS \
              WHERE TABLE_SCHEMA = DATABASE() AND INDEX_NAME <> 'PRIMARY' \
              ORDER BY TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX",
@@ -698,18 +761,24 @@ impl Introspect for MySql {
             let unique = int(c.next()?)? == 0;
             let col = text(c.next()?)?;
             let full_text = text(c.next()?)?.eq_ignore_ascii_case("FULLTEXT");
+            let desc = opt_text(c.next()?)?.as_deref() == Some("D");
             if let Some(t) = out.iter_mut().find(|t| t.name == table) {
                 if t.foreign_keys.iter().any(|f| f.name.as_deref() == Some(iname.as_str())) {
                     continue;
                 }
                 match t.indexes.iter_mut().find(|i| i.name == iname) {
-                    Some(i) => i.columns.push(col),
+                    Some(i) => {
+                        i.columns.push(col);
+                        i.descending.push(desc);
+                    }
                     None => t.indexes.push(Index {
                         name: iname,
                         columns: vec![col],
                         unique,
                         predicate: None,
                         full_text,
+                        using: None,
+                        descending: vec![desc],
                     }),
                 }
             }
@@ -720,7 +789,13 @@ impl Introspect for MySql {
             };
             for i in t.indexes.iter_mut().filter(|i| i.columns.last() == Some(col)) {
                 i.columns.pop();
+                i.descending.truncate(i.columns.len());
                 i.predicate = mysql_live_predicate(expr);
+            }
+        }
+        for t in &mut out {
+            for i in &mut t.indexes {
+                i.normalize_order();
             }
         }
         for r in db.query(

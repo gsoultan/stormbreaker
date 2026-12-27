@@ -156,6 +156,7 @@ struct FieldOpts {
     renamed_from: Option<String>,
     soft_delete: bool,
     fulltext: bool,
+    generated: Option<String>,
     references: Option<(String, String)>,
     on_delete: Option<String>,
     shard_key: bool,
@@ -203,6 +204,20 @@ struct IndexOpts {
     name: String,
     columns: Vec<String>,
     unique: bool,
+    using: Option<String>,
+    predicate: Option<String>,
+}
+
+/// The column an index entry names: `"created DESC"` names `created`.
+fn column_of_index_entry(entry: &str) -> &str {
+    let e = entry.trim();
+    let upper = e.to_ascii_uppercase();
+    for suffix in [" DESC", " ASC"] {
+        if upper.ends_with(suffix) {
+            return e[..e.len() - suffix.len()].trim_end();
+        }
+    }
+    e
 }
 
 fn snake_case(s: &str) -> String {
@@ -293,6 +308,8 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                     name: String::new(),
                     columns: Vec::new(),
                     unique: false,
+                    using: None,
+                    predicate: None,
                 };
                 m.parse_nested_meta(|im| {
                     if im.path.is_ident("name") {
@@ -301,8 +318,12 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                         ix.unique = true;
                     } else if im.path.is_ident("columns") {
                         ix.columns = string_list(im.input)?;
+                    } else if im.path.is_ident("using") {
+                        ix.using = Some(im.value()?.parse::<LitStr>()?.value());
+                    } else if im.path.is_ident("predicate") {
+                        ix.predicate = Some(im.value()?.parse::<LitStr>()?.value());
                     } else {
-                        return Err(im.error("expected name, columns(...) or unique"));
+                        return Err(im.error("expected name, columns(...), unique, using or predicate"));
                     }
                     Ok(())
                 })?;
@@ -333,6 +354,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     let mut set_key = None;
     let mut index = 0usize;
     let mut pk_count = 0;
+    let mut auto_increment_count = 0;
     let mut column_names: Vec<String> = Vec::new();
     let mut soft_delete_count = 0;
     let mut checks = Vec::new();
@@ -369,6 +391,8 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                     o.shard_key = true;
                 } else if p.is_ident("fulltext") {
                     o.fulltext = true;
+                } else if p.is_ident("generated") {
+                    o.generated = Some(m.value()?.parse::<LitStr>()?.value());
                 } else if p.is_ident("references") {
                     let v = m.value()?.parse::<LitStr>()?;
                     o.references = Some(parse_reference(&v.value(), v.span())?);
@@ -378,7 +402,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 } else {
                     return Err(m.error(
                         "expected column, primary_key, auto_increment, unique, index, skip, max_len, default, \
-                         renamed_from, soft_delete, shard_key, fulltext, references or on_delete",
+                         renamed_from, soft_delete, shard_key, fulltext, generated, references or on_delete",
                     ));
                 }
                 Ok(())
@@ -394,6 +418,15 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
         }
         if o.primary_key {
             pk_count += 1;
+        }
+        if o.auto_increment {
+            auto_increment_count += 1;
+        }
+        if o.generated.is_some() && (o.primary_key || o.default.is_some() || o.soft_delete) {
+            return Err(Error::new(
+                fident.span(),
+                "a generated column cannot be a primary_key, have a default or be soft_delete",
+            ));
         }
         let name = o.column.clone().unwrap_or_else(|| fident.to_string());
         if column_names.contains(&name) {
@@ -465,6 +498,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
         }
         let default = opt(&o.default);
         let renamed = opt(&o.renamed_from);
+        let generated = opt(&o.generated);
         col_defs.push(quote! {
             ::stormbreaker::schema::ColumnDef {
                 name: #name,
@@ -478,6 +512,7 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
                 renamed_from: #renamed,
                 soft_delete: #sd,
                 full_text: #ft,
+                generated: #generated,
             }
         });
         let const_ident = format_ident!("{}", fident.to_string().to_uppercase(), span = fident.span());
@@ -502,15 +537,16 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     if soft_delete_count > 1 {
         return Err(Error::new(ident.span(), "one soft_delete column per model"));
     }
-    if pk_count > 1 {
+    if pk_count > 1 && auto_increment_count > 0 {
         return Err(Error::new(
             ident.span(),
-            "one primary_key field per model; declare a composite key with index(..., unique)",
+            "a composite primary key cannot be auto_increment",
         ));
     }
     for ix in &indexes {
         for c in &ix.columns {
-            if !column_names.contains(c) {
+            let c = column_of_index_entry(c);
+            if !column_names.iter().any(|n| n == c) {
                 return Err(Error::new(
                     Span::call_site(),
                     format!("index {} names unknown column {c}", ix.name),
@@ -520,7 +556,20 @@ fn expand(input: DeriveInput) -> syn::Result<TokenStream2> {
     }
     let index_defs = indexes.iter().map(|ix| {
         let (n, cols, u) = (&ix.name, &ix.columns, ix.unique);
-        quote! { ::stormbreaker::schema::IndexDef { name: #n, columns: &[#(#cols),*], unique: #u } }
+        let opt = |s: &Option<String>| match s {
+            Some(v) => quote! { ::core::option::Option::Some(#v) },
+            None => quote! { ::core::option::Option::None },
+        };
+        let (using, predicate) = (opt(&ix.using), opt(&ix.predicate));
+        quote! {
+            ::stormbreaker::schema::IndexDef {
+                name: #n,
+                columns: &[#(#cols),*],
+                unique: #u,
+                using: #using,
+                predicate: #predicate,
+            }
+        }
     });
     for fk in &fks {
         for c in &fk.columns {

@@ -30,6 +30,9 @@ pub enum ColumnType {
     /// A list of values: `Vec<T>`. A native array on PostgreSQL, a JSON
     /// array elsewhere.
     Array(Elem),
+    /// A full-text document: `tsvector` on PostgreSQL, text elsewhere.
+    /// [`crate::TsVector`]; usually a generated column.
+    TsVector,
 }
 
 /// The element type of an array column.
@@ -101,6 +104,9 @@ pub struct ColumnDef {
     pub soft_delete: bool,
     /// `#[storm(fulltext)]`: searchable with [`crate::Col::matches`].
     pub full_text: bool,
+    /// `#[storm(generated = "expr")]`: a stored column the database computes
+    /// from `expr`. Inserts and updates leave it out.
+    pub generated: Option<&'static str>,
 }
 
 /// A CHECK constraint declared with `#[storm(check(name = "...", expr = "..."))]`.
@@ -127,12 +133,18 @@ pub struct ForeignKeyDef {
 }
 
 /// A multi-column index declared on the model with
-/// `#[storm(index(name = "...", columns("a", "b"), unique))]`.
+/// `#[storm(index(name = "...", columns("a", "b DESC"), unique, using = "brin", predicate = "..."))]`.
 #[derive(Debug, Clone, Copy)]
 pub struct IndexDef {
     pub name: &'static str,
+    /// Column names, each optionally followed by ` DESC`.
     pub columns: &'static [&'static str],
     pub unique: bool,
+    /// The index method (`brin`, `gin`, `hash`, ...); `None` for the
+    /// default B-tree. PostgreSQL only: other engines build their default.
+    pub using: Option<&'static str>,
+    /// The WHERE of a partial index.
+    pub predicate: Option<&'static str>,
 }
 
 /// A model's table.
@@ -146,9 +158,19 @@ pub struct TableDef {
 }
 
 impl TableDef {
-    /// The primary key's column, if the model has a single-column one.
+    /// The primary key's column, if the model has a single-column one. A
+    /// composite key has none: CRUD by key (`get`, `update`, `delete`) is
+    /// refused, and its rows are reached through a query instead.
     pub fn primary_key(&self) -> Option<(usize, &'static ColumnDef)> {
-        self.columns.iter().enumerate().find(|(_, c)| c.primary_key)
+        let mut keys = self.columns.iter().enumerate().filter(|(_, c)| c.primary_key);
+        let first = keys.next()?;
+        keys.next().is_none().then_some(first)
+    }
+
+    /// Whether the column at `i` is written by inserts and updates: every
+    /// column but a generated one.
+    pub fn writable(&self, i: usize) -> bool {
+        self.columns.get(i).is_some_and(|c| c.generated.is_none())
     }
 
     /// The soft-delete column, if the model has one.
@@ -171,6 +193,8 @@ impl TableDef {
                     unique: true,
                     predicate: live.clone(),
                     full_text: false,
+                    using: None,
+                    descending: Vec::new(),
                 });
             } else if c.indexed && !c.primary_key {
                 indexes.push(Index {
@@ -179,17 +203,31 @@ impl TableDef {
                     unique: false,
                     predicate: None,
                     full_text: false,
+                    using: None,
+                    descending: Vec::new(),
                 });
             }
         }
         for i in self.indexes {
-            indexes.push(Index {
+            let (columns, descending) = i.columns.iter().map(|c| split_order(c)).unzip();
+            // A declared predicate is the index's own; on a soft-delete
+            // table a unique index without one covers the live rows.
+            let predicate = match (i.predicate, i.unique) {
+                (Some(p), _) => Some(p.to_string()),
+                (None, true) => live.clone(),
+                (None, false) => None,
+            };
+            let mut ix = Index {
                 name: i.name.to_string(),
-                columns: i.columns.iter().map(|s| s.to_string()).collect(),
+                columns,
                 unique: i.unique,
-                predicate: if i.unique { live.clone() } else { None },
+                predicate,
                 full_text: false,
-            });
+                using: i.using.map(|u| u.to_ascii_lowercase()),
+                descending,
+            };
+            ix.normalize_order();
+            indexes.push(ix);
         }
         for c in self.columns.iter().filter(|c| c.full_text) {
             indexes.push(Index {
@@ -198,6 +236,8 @@ impl TableDef {
                 unique: false,
                 predicate: None,
                 full_text: true,
+                using: None,
+                descending: Vec::new(),
             });
         }
         let checks = self
@@ -233,6 +273,7 @@ impl TableDef {
                     auto_increment: c.auto_increment,
                     default: c.default.map(str::to_string),
                     renamed_from: c.renamed_from.map(str::to_string),
+                    generated: c.generated.map(str::to_string),
                 })
                 .collect(),
             indexes,
@@ -280,6 +321,8 @@ pub struct Column {
     pub auto_increment: bool,
     pub default: Option<String>,
     pub renamed_from: Option<String>,
+    /// The expression of a stored generated column.
+    pub generated: Option<String>,
 }
 
 /// An owned index.
@@ -294,6 +337,40 @@ pub struct Index {
     /// FULLTEXT index on MySQL, an FTS5 table kept in step by triggers on
     /// SQLite.
     pub full_text: bool,
+    /// The index method when it is not the default (`brin`, `gin`, ...),
+    /// lower case. Only PostgreSQL builds and reports one.
+    pub using: Option<String>,
+    /// Which of `columns` are in descending order. Shorter than `columns`
+    /// (or empty) means the rest are ascending.
+    pub descending: Vec<bool>,
+}
+
+impl Index {
+    /// Whether column `i` is in descending order.
+    pub fn is_descending(&self, i: usize) -> bool {
+        self.descending.get(i).copied().unwrap_or(false)
+    }
+
+    /// Drops trailing ascending flags, so two indexes in the same order
+    /// compare equal however their flags were written.
+    pub fn normalize_order(&mut self) {
+        while self.descending.last() == Some(&false) {
+            self.descending.pop();
+        }
+    }
+}
+
+/// `"col DESC"` → `("col", true)`; `"col"` or `"col ASC"` → `("col", false)`.
+pub fn split_order(c: &str) -> (String, bool) {
+    let c = c.trim();
+    let upper = c.to_ascii_uppercase();
+    if let Some(stripped) = upper.strip_suffix(" DESC") {
+        (c[..stripped.len()].trim_end().to_string(), true)
+    } else if let Some(stripped) = upper.strip_suffix(" ASC") {
+        (c[..stripped.len()].trim_end().to_string(), false)
+    } else {
+        (c.to_string(), false)
+    }
 }
 
 /// Normalises a column default for comparison: PostgreSQL reports

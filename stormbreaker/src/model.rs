@@ -194,7 +194,7 @@ pub(crate) fn select_list<D: Dialect>(buf: &mut String, t: &TableDef) {
 fn insert_head<D: Dialect>(t: &TableDef, rows: usize) -> String {
     let mut s = String::from("INSERT INTO ");
     D::quote(&mut s, t.name);
-    let cols: Vec<_> = t.columns.iter().filter(|c| !c.auto_increment).collect();
+    let cols: Vec<_> = t.columns.iter().filter(|c| inserted(c)).collect();
     if cols.is_empty() {
         s.push_str(" DEFAULT VALUES");
         return s;
@@ -249,6 +249,14 @@ fn update_columns<M: Model, E: Executor + ?Sized>(m: &M, db: &E, cols: &[usize])
 
 /// `UPDATE ... SET cols WHERE key = ?`; `None` when there is nothing to set.
 pub(crate) fn update_stmt<M: Model, D: Dialect>(m: &M, cols: &[usize]) -> Result<Option<QStmt>> {
+    // The database writes a generated column; an update leaves it out.
+    let writable: Vec<usize>;
+    let cols = if cols.iter().all(|i| M::TABLE.writable(*i)) {
+        cols
+    } else {
+        writable = cols.iter().copied().filter(|i| M::TABLE.writable(*i)).collect();
+        &writable
+    };
     if cols.is_empty() {
         return Ok(None);
     }
@@ -286,7 +294,9 @@ pub(crate) fn update_stmt<M: Model, D: Dialect>(m: &M, cols: &[usize]) -> Result
 pub(crate) fn update_indexes<M: Model>(cols: Option<&[AnyCol<M>]>) -> Result<Vec<usize>> {
     let (ki, _) = key_of::<M>()?;
     Ok(match cols {
-        None => (0..M::TABLE.columns.len()).filter(|i| *i != ki).collect(),
+        None => (0..M::TABLE.columns.len())
+            .filter(|i| *i != ki && M::TABLE.writable(*i))
+            .collect(),
         Some(cols) => {
             let mut idx: Vec<usize> = cols.iter().map(|c| c.index).filter(|i| *i != ki).collect();
             idx.sort_unstable();
@@ -307,7 +317,7 @@ pub(crate) fn insert_sql<M: Model, D: Dialect>(rows: usize) -> std::sync::Arc<st
 
 /// How many rows one `insert_many` statement carries.
 pub(crate) fn insert_chunk<M: Model>() -> usize {
-    let per_row = M::TABLE.columns.iter().filter(|c| !c.auto_increment).count().max(1);
+    let per_row = M::TABLE.columns.iter().filter(|c| inserted(c)).count().max(1);
     (MAX_PARAMS / per_row).clamp(1, 1000)
 }
 
@@ -489,11 +499,17 @@ impl<M: Model> std::ops::DerefMut for Tracked<M> {
     }
 }
 
+/// Whether an insert writes the column: not a key the database makes, nor
+/// a column it generates.
+fn inserted(c: &crate::schema::ColumnDef) -> bool {
+    !c.auto_increment && c.generated.is_none()
+}
+
 pub(crate) fn insert_args<M: Model>(m: &M) -> Vec<Value> {
     m.to_values()
         .into_iter()
         .zip(M::TABLE.columns)
-        .filter(|(_, c)| !c.auto_increment)
+        .filter(|(_, c)| inserted(c))
         .map(|(v, _)| v)
         .collect()
 }
@@ -535,7 +551,7 @@ impl<M: Model> OnConflict<M> {
             .columns
             .iter()
             .enumerate()
-            .filter(|(i, c)| !c.primary_key && !self.target.contains(i))
+            .filter(|(i, c)| !c.primary_key && c.generated.is_none() && !self.target.contains(i))
             .map(|(i, _)| i)
             .collect();
         self
@@ -711,7 +727,7 @@ impl<M: Model> Crud for M {
         let columns: Vec<&str> = M::TABLE
             .columns
             .iter()
-            .filter(|c| !c.auto_increment)
+            .filter(|c| inserted(c))
             .map(|c| c.name)
             .collect();
         let values: Vec<Vec<Value>> = rows.iter().map(insert_args).collect();

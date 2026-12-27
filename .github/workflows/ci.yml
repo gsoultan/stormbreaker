@@ -79,7 +79,7 @@ jobs:
         run: >-
           cargo test --all-features -p stormbreaker
           --test mysql --test phase2_mysql --test phase3_mysql --test phase3b_mysql --test phase3c_mysql
-          --test phase4_mysql --test async_mysql
+          --test phase4_mysql --test phase5_mysql --test async_mysql
       - name: Cassandra suite on Cassandra 5
         env:
           STORMBREAKER_CASSANDRA_URL: cassandra://127.0.0.1:9043/sb

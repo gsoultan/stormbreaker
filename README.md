@@ -402,6 +402,46 @@ On SQLite, a change it has no `ALTER` for becomes one table rebuild, copying
 the rows (renamed columns from their old names) inside the same transaction,
 with foreign keys checked before the commit.
 
+### Composite keys, index options and generated columns
+
+```rust
+#[derive(Model)]
+#[storm(
+    table = "memberships",
+    // Columns in descending order, a partial index, and an index method
+    // (PostgreSQL; other engines build their default).
+    index(name = "ix_memberships_recent", columns("team_id", "joined DESC")),
+    index(name = "ix_memberships_admins", columns("user_id"), predicate = "role > 1"),
+    index(name = "ix_memberships_joined", columns("joined"), using = "brin")
+)]
+struct Membership {
+    #[storm(primary_key)] // two keys make PRIMARY KEY (team_id, user_id)
+    team_id: String,
+    #[storm(primary_key)]
+    user_id: String,
+    role: i32,
+    joined: i64,
+}
+
+#[derive(Model)]
+#[storm(table = "passages", index(name = "ix_passages_search", columns("search"), using = "gin"))]
+struct Passage {
+    #[storm(primary_key, auto_increment)]
+    id: i64,
+    text: String,
+    // Computed and stored by the database; inserts and updates leave it out.
+    #[storm(generated = "to_tsvector('english'::regconfig, text)")]
+    search: stormbreaker::TsVector,
+}
+```
+
+A model with a composite key is inserted, upserted and queried as usual;
+`update`, `delete` and the other calls by key need a one-column key, so its
+rows are changed through a query. As with checks, write a predicate or a
+generated expression the way the database prints it back. Changing a
+generated expression makes the column again (nothing is lost); turning a
+plain column into a generated one, or back, is destructive.
+
 ## Features
 
 | Feature | Default | Enables |
