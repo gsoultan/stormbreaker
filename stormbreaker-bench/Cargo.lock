@@ -327,16 +327,18 @@ dependencies = [
 
 [[package]]
 name = "dbio-core"
-version = "0.1.0"
-source = "git+https://github.com/gsoultan/dbio?rev=a42ba36d249525ac139b1229adb43029d52a7a73#a42ba36d249525ac139b1229adb43029d52a7a73"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76a2b06c484f541e24f3d220cd242083ab44bf46e7576dbae3bcf8a3c372bf9e"
 dependencies = [
  "getrandom 0.2.17",
 ]
 
 [[package]]
 name = "dbio-postgres"
-version = "0.1.0"
-source = "git+https://github.com/gsoultan/dbio?rev=a42ba36d249525ac139b1229adb43029d52a7a73#a42ba36d249525ac139b1229adb43029d52a7a73"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e37e3fdfe5fd54fc919ab720a22006d38953a93414741e586438f7ed6763280e"
 dependencies = [
  "dbio-core",
  "hmac 0.13.0",

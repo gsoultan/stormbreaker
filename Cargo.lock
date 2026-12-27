@@ -194,16 +194,18 @@ dependencies = [
 
 [[package]]
 name = "dbio-cassandra"
-version = "0.1.0"
-source = "git+https://github.com/gsoultan/dbio?rev=a42ba36d249525ac139b1229adb43029d52a7a73#a42ba36d249525ac139b1229adb43029d52a7a73"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e0fc3f00800d7882ed099eec4da8c9dc9f5efb57c8806b915c65a19bc3402c2"
 dependencies = [
  "dbio-core",
 ]
 
 [[package]]
 name = "dbio-core"
-version = "0.1.0"
-source = "git+https://github.com/gsoultan/dbio?rev=a42ba36d249525ac139b1229adb43029d52a7a73#a42ba36d249525ac139b1229adb43029d52a7a73"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "76a2b06c484f541e24f3d220cd242083ab44bf46e7576dbae3bcf8a3c372bf9e"
 dependencies = [
  "getrandom 0.2.17",
  "kinetio",
@@ -211,8 +213,9 @@ dependencies = [
 
 [[package]]
 name = "dbio-mongo"
-version = "0.1.0"
-source = "git+https://github.com/gsoultan/dbio?rev=a42ba36d249525ac139b1229adb43029d52a7a73#a42ba36d249525ac139b1229adb43029d52a7a73"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "089eda861c816375e09ddbcf31ddd3d58fd36b201321ed597a247fedd728dcb1"
 dependencies = [
  "dbio-core",
  "hmac",
@@ -223,8 +226,9 @@ dependencies = [
 
 [[package]]
 name = "dbio-mysql"
-version = "0.1.0"
-source = "git+https://github.com/gsoultan/dbio?rev=a42ba36d249525ac139b1229adb43029d52a7a73#a42ba36d249525ac139b1229adb43029d52a7a73"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4361ee9f4c00fd1ec687d679bb97f104824a0eb507b893ffe7373b64d6628ef"
 dependencies = [
  "dbio-core",
  "hmac",
@@ -237,8 +241,9 @@ dependencies = [
 
 [[package]]
 name = "dbio-postgres"
-version = "0.1.0"
-source = "git+https://github.com/gsoultan/dbio?rev=a42ba36d249525ac139b1229adb43029d52a7a73#a42ba36d249525ac139b1229adb43029d52a7a73"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e37e3fdfe5fd54fc919ab720a22006d38953a93414741e586438f7ed6763280e"
 dependencies = [
  "dbio-core",
  "hmac",
@@ -248,8 +253,9 @@ dependencies = [
 
 [[package]]
 name = "dbio-redis"
-version = "0.1.0"
-source = "git+https://github.com/gsoultan/dbio?rev=a42ba36d249525ac139b1229adb43029d52a7a73#a42ba36d249525ac139b1229adb43029d52a7a73"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b791e0f8d198b134b5dc7f76546e9c7ef0efaf09fd815465beaabd412ed42f8"
 dependencies = [
  "dbio-core",
 ]
@@ -475,16 +481,18 @@ dependencies = [
 
 [[package]]
 name = "kinetio"
-version = "0.2.0"
-source = "git+https://github.com/gsoultan/kinetio?rev=40ced537496a1c5717657bfac810e947fd55b7a4#40ced537496a1c5717657bfac810e947fd55b7a4"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7d07cc640ce7f86ba859f996674145d8d2f5534c55e54c7de2d7b350f13a726e"
 dependencies = [
  "kinetio-macros",
 ]
 
 [[package]]
 name = "kinetio-macros"
-version = "0.2.0"
-source = "git+https://github.com/gsoultan/kinetio?rev=40ced537496a1c5717657bfac810e947fd55b7a4#40ced537496a1c5717657bfac810e947fd55b7a4"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b7f28ce9d0c7ac619993748a5681d556e48c47a6f23b6489d04a2a7b30a9d7a"
 
 [[package]]
 name = "lazy_static"
