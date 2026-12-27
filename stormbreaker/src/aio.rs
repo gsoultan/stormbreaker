@@ -42,7 +42,7 @@ use std::marker::PhantomData;
 
 use crate::dialect::Dialect;
 use crate::error::{Error, Result};
-use crate::executor::Executor;
+use crate::executor::{Executor, RowFn};
 use crate::model::{
     by_key_stmt, find_sql, has_generated_key, insert_args, insert_chunk, insert_sql, set_keys, update_indexes,
     update_stmt, ByKey, Model, OnConflict, Tracked,
@@ -58,6 +58,16 @@ pub trait AsyncExecutor {
 
     /// Runs a statement that returns rows.
     async fn query(&self, sql: &str, args: &[Value]) -> Result<Vec<Row>>;
+
+    /// Runs a statement that returns rows and hands each row's values to
+    /// `f` as the driver reads them: [`Executor::query_each`]. The default
+    /// goes through [`query`](Self::query).
+    async fn query_each(&self, sql: &str, args: &[Value], f: &mut RowFn<'_>) -> Result<()> {
+        for row in self.query(sql, args).await? {
+            f(&mut row.into_iter().map(Ok))?;
+        }
+        Ok(())
+    }
 
     /// Runs a statement and returns the number of rows it affected.
     async fn execute(&self, sql: &str, args: &[Value]) -> Result<u64>;
@@ -80,6 +90,10 @@ impl<E: AsyncExecutor + ?Sized> AsyncExecutor for &E {
 
     async fn query(&self, sql: &str, args: &[Value]) -> Result<Vec<Row>> {
         (**self).query(sql, args).await
+    }
+
+    async fn query_each(&self, sql: &str, args: &[Value], f: &mut RowFn<'_>) -> Result<()> {
+        (**self).query_each(sql, args, f).await
     }
 
     async fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {
@@ -138,9 +152,23 @@ fn hooks<E: AsyncExecutor + ?Sized>() -> Offline<E::Dialect> {
     Offline::new()
 }
 
-fn models<M: Model, D: Dialect>(rows: Vec<Row>) -> Result<Vec<M>> {
-    let mut out = rows.into_iter().map(M::from_row).collect::<Result<Vec<M>>>()?;
-    let h = Offline::<D>::new();
+/// Runs `sql` and decodes each row into `M` as it streams in, at most
+/// `limit` of them, then runs `after_find` on each.
+async fn models<M: Model, E: AsyncExecutor + ?Sized>(
+    db: &E,
+    sql: &str,
+    args: &[Value],
+    limit: Option<usize>,
+) -> Result<Vec<M>> {
+    let mut out = Vec::new();
+    db.query_each(sql, args, &mut |vals| {
+        if limit.is_none_or(|n| out.len() < n) {
+            out.push(M::from_values(vals)?);
+        }
+        Ok(())
+    })
+    .await?;
+    let h = Offline::<E::Dialect>::new();
     for m in &mut out {
         m.__after_find(&h)?;
     }
@@ -155,7 +183,7 @@ impl<M: Model> Select<M> {
         db: &E,
     ) -> Result<Vec<M>> {
         let (sql, args) = self.select_stmt::<E::Dialect>()?;
-        models::<M, E::Dialect>(db.query(&sql, &args).await?)
+        models::<M, E>(db, &sql, &args, None).await
     }
 
     /// [`Select::first`], awaited.
@@ -434,8 +462,10 @@ impl<M: Model> AsyncCrud for M {
         key: K,
     ) -> Result<Option<Self>> {
         let sql = find_sql::<M, E::Dialect>()?;
-        let rows = db.query(&sql, &[key.to_value()]).await?;
-        Ok(models::<M, E::Dialect>(rows)?.into_iter().next())
+        Ok(models::<M, E>(db, &sql, &[key.to_value()], Some(1))
+            .await?
+            .into_iter()
+            .next())
     }
 }
 
@@ -491,7 +521,7 @@ impl Raw {
         &self,
         db: &E,
     ) -> Result<Vec<M>> {
-        models::<M, E::Dialect>(self.query_async(db).await?)
+        models::<M, E>(db, &self.to_sql::<E::Dialect>(), self.args(), None).await
     }
 
     /// [`Raw::execute`], awaited.

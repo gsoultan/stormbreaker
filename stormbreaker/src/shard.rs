@@ -435,6 +435,10 @@ impl<E: crate::aio::AsyncExecutor + ?Sized> crate::aio::AsyncExecutor for Bound<
         self.ex.query(sql, args).await
     }
 
+    async fn query_each(&self, sql: &str, args: &[Value], f: &mut crate::RowFn<'_>) -> Result<()> {
+        self.ex.query_each(sql, args, f).await
+    }
+
     async fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {
         self.ex.execute(sql, args).await
     }
@@ -497,6 +501,10 @@ impl<T: crate::aio::AsyncExecutor> crate::aio::AsyncExecutor for BoundTx<T> {
 
     async fn query(&self, sql: &str, args: &[Value]) -> Result<Vec<Row>> {
         self.tx.query(sql, args).await
+    }
+
+    async fn query_each(&self, sql: &str, args: &[Value], f: &mut crate::RowFn<'_>) -> Result<()> {
+        self.tx.query_each(sql, args, f).await
     }
 
     async fn execute(&self, sql: &str, args: &[Value]) -> Result<u64> {

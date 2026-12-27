@@ -332,6 +332,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a2b06c484f541e24f3d220cd242083ab44bf46e7576dbae3bcf8a3c372bf9e"
 dependencies = [
  "getrandom 0.2.17",
+ "kinetio",
+]
+
+[[package]]
+name = "dbio-mysql"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e4361ee9f4c00fd1ec687d679bb97f104824a0eb507b893ffe7373b64d6628ef"
+dependencies = [
+ "dbio-core",
+ "hmac 0.13.0",
+ "rand_core 0.6.4",
+ "rsa",
+ "sha1 0.10.7",
+ "sha1 0.11.0",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -972,6 +988,21 @@ dependencies = [
  "tokio",
  "wasm-bindgen",
 ]
+
+[[package]]
+name = "kinetio"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0c45363d98a633ac46a1d450e568d78648d227e0d098d859a48917fc7b8f530b"
+dependencies = [
+ "kinetio-macros",
+]
+
+[[package]]
+name = "kinetio-macros"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "37e8db02edd46b92790f253d2dce0da6df0537a751d0224cc30a18a03fd986c3"
 
 [[package]]
 name = "lazy_static"
@@ -1626,6 +1657,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aacc4cc499359472b4abe1bf11d0b12e688af9a805fa5e3016f9a386dc2d0214"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.3.2",
+ "digest 0.11.3",
+]
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1833,7 +1875,7 @@ dependencies = [
  "rand 0.8.8",
  "rsa",
  "serde",
- "sha1",
+ "sha1 0.10.7",
  "sha2 0.10.9",
  "smallvec",
  "sqlx-core",
@@ -1927,6 +1969,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "dbio-core",
+ "dbio-mysql",
  "dbio-postgres",
  "rust_decimal",
  "serde_json",
@@ -1941,6 +1984,7 @@ version = "0.0.0"
 dependencies = [
  "chrono",
  "diesel",
+ "kinetio",
  "sea-orm",
  "sqlx",
  "stormbreaker",
