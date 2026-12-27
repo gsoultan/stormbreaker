@@ -34,12 +34,12 @@ check-postgres = ["stormbreaker-macros/check-postgres"]
 
 [dependencies]
 stormbreaker-macros = { path = "../stormbreaker-macros", version = "0.1.0" }
-dbio-postgres = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", default-features = false, optional = true }
-dbio-mysql = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", default-features = false, features = ["rsa"], optional = true }
-dbio-cassandra = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", default-features = false, optional = true }
-dbio-mongo = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", default-features = false, optional = true }
-dbio-redis = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", default-features = false, optional = true }
-dbio-core = { git = "https://github.com/gsoultan/dbio", rev = "a42ba36d249525ac139b1229adb43029d52a7a73", optional = true }
+dbio-postgres = { version = "0.1.1", default-features = false, optional = true }
+dbio-mysql = { version = "0.1.1", default-features = false, features = ["rsa"], optional = true }
+dbio-cassandra = { version = "0.1.1", default-features = false, optional = true }
+dbio-mongo = { version = "0.1.1", default-features = false, optional = true }
+dbio-redis = { version = "0.1.1", default-features = false, optional = true }
+dbio-core = { version = "0.1.1", optional = true }
 rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
@@ -49,4 +49,4 @@ rust_decimal = { version = "1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # The runtime the async tests run on.
-kinetio = { git = "https://github.com/gsoultan/kinetio", rev = "40ced537496a1c5717657bfac810e947fd55b7a4" }
+kinetio = "0.3.1"
