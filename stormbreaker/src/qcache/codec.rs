@@ -76,6 +76,7 @@ fn put_type(b: &mut Vec<u8>, t: &ColumnType) {
             b.push(16);
             b.push(elem_tag(*e));
         }
+        ColumnType::TsVector => b.push(17),
     }
 }
 
@@ -258,6 +259,7 @@ impl<'a> Reader<'a> {
             14 => ColumnType::Json,
             15 => ColumnType::Decimal,
             16 => ColumnType::Array(elem_of(self.byte()?)?),
+            17 => ColumnType::TsVector,
             _ => return None,
         })
     }

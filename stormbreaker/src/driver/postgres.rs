@@ -319,6 +319,8 @@ fn null_oid(ty: &ColumnType) -> u32 {
         ColumnType::Json => oid::JSONB,
         ColumnType::Decimal => oid::NUMERIC,
         ColumnType::Array(e) => array_oid(*e),
+        // tsvector: dbio names no constant for it.
+        ColumnType::TsVector => 3614,
     }
 }
 

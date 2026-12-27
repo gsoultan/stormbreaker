@@ -122,6 +122,7 @@ fn rust_type(ty: ColumnType) -> String {
         ColumnType::Json => "serde_json::Value".into(),
         ColumnType::Decimal => "rust_decimal::Decimal".into(),
         ColumnType::Array(e) => format!("Vec<{}>", elem_type(e)),
+        ColumnType::TsVector => "stormbreaker::TsVector".into(),
     }
 }
 

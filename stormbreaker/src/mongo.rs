@@ -303,7 +303,7 @@ fn read_value(b: Option<Bson<'_>>, ty: ColumnType, column: &'static str) -> Resu
             Bson::Double(x) => Value::F64(x),
             _ => return Err(bad("a double")),
         },
-        ColumnType::Text | ColumnType::Varchar(_) => match b {
+        ColumnType::Text | ColumnType::Varchar(_) | ColumnType::TsVector => match b {
             Bson::String(s) => Value::Text(s.to_string()),
             _ => return Err(bad("a string")),
         },
@@ -748,7 +748,7 @@ fn bson_type(ty: ColumnType) -> Option<&'static str> {
         ColumnType::SmallInt | ColumnType::Int => "int",
         ColumnType::BigInt => "long",
         ColumnType::Real | ColumnType::Double => "double",
-        ColumnType::Text | ColumnType::Varchar(_) => "string",
+        ColumnType::Text | ColumnType::Varchar(_) | ColumnType::TsVector => "string",
         ColumnType::Bytes | ColumnType::Uuid => "binData",
         ColumnType::Timestamp | ColumnType::DateTime | ColumnType::Date => "date",
         ColumnType::Json => return None,

@@ -72,7 +72,7 @@ pub use query::{
     Union, WithMany, WithManyThrough, WithOne,
 };
 pub use stormbreaker_macros::{sql, Model};
-pub use value::{ArrayElem, Row, SqlType, Value};
+pub use value::{ArrayElem, Row, SqlType, TsVector, Value};
 
 /// Everything a model file needs.
 pub mod prelude {

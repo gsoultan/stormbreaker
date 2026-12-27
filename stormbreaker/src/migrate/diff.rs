@@ -42,6 +42,12 @@ fn render<D: Dialect>(t: &Table) -> Table {
             i.predicate = None;
         }
     }
+    if !D::INDEX_METHODS {
+        // Built with the engine's default method, and read back that way.
+        for i in &mut t.indexes {
+            i.using = None;
+        }
+    }
     let keyed: Vec<String> = t
         .indexes
         .iter()
@@ -127,9 +133,23 @@ fn by_dependency(tables: Vec<&Table>) -> Vec<&Table> {
 
 fn same_index(a: &Index, b: &Index) -> bool {
     a.columns == b.columns
+        && (0..a.columns.len()).all(|i| a.is_descending(i) == b.is_descending(i))
+        && a.using == b.using
         && a.unique == b.unique
         && a.full_text == b.full_text
         && a.predicate.as_deref().map(normalize_predicate) == b.predicate.as_deref().map(normalize_predicate)
+}
+
+/// Whether two generated-column expressions are the same. An empty one is
+/// a generated column whose expression the engine did not report (SQLite,
+/// when its CREATE TABLE could not be read), which matches any.
+fn same_generated(have: Option<&str>, want: Option<&str>) -> bool {
+    match (have, want) {
+        (None, None) => true,
+        (Some(""), Some(_)) => true,
+        (Some(h), Some(w)) => normalize_predicate(h) == normalize_predicate(w),
+        _ => false,
+    }
 }
 
 /// Computes the steps that take `have` to `want`. Tables in `have` that no
@@ -221,11 +241,41 @@ fn alter_table<D: Dialect>(w: &Table, h: &Table, all: &[Table]) -> Vec<Change> {
                         vec![D::rename_column(t, &hc.name, &wc.name)],
                     ));
                 }
+                // A generated column is made again from its new expression:
+                // its values are derived, so dropping it loses nothing.
+                if !same_generated(hc.generated.as_deref(), wc.generated.as_deref()) {
+                    let mut stmts = vec![D::drop_column(t, &hc.name)];
+                    stmts.push(D::add_column(t, wc, &wc.type_name));
+                    // Dropping the column dropped the indexes over it; the
+                    // ones the index diff below keeps are made again here.
+                    for wi in w.indexes.iter().filter(|wi| wi.columns.contains(&wc.name)) {
+                        if h.indexes.iter().any(|hi| hi.name == wi.name && same_index(hi, wi)) {
+                            stmts.extend(D::index_statements(t, wi));
+                        }
+                    }
+                    // Only a column that was and stays generated loses
+                    // nothing: a plain column's values are its own.
+                    let loss = (hc.generated.is_none() || wc.generated.is_none())
+                        .then(|| format!("drops column {t}.{} and its data to make it again", wc.name));
+                    if D::REBUILD_TO_ALTER {
+                        rebuild_for.push(format!("regenerates {}", wc.name));
+                        rebuild_loses.extend(loss);
+                    } else {
+                        let c = change(ChangeKind::AlterColumn, Object::Column, t, &wc.name, stmts);
+                        alters.push(match loss {
+                            Some(why) => destructive(c, why),
+                            None => c,
+                        });
+                    }
+                    continue;
+                }
                 let type_changed = hc.type_name != wc.type_name;
                 let null_changed = hc.nullable != wc.nullable;
-                // An identity's default belongs to the engine, not the model.
+                // An identity's default belongs to the engine, not the model,
+                // and a generated column has none.
                 let default_changed = !wc.auto_increment
                     && !hc.auto_increment
+                    && wc.generated.is_none()
                     && hc.default.as_deref().map(normalize_default) != wc.default.as_deref().map(normalize_default);
                 if !type_changed && !null_changed && !default_changed {
                     continue;
@@ -257,7 +307,8 @@ fn alter_table<D: Dialect>(w: &Table, h: &Table, all: &[Table]) -> Vec<Change> {
                 }
             }
             None => {
-                let no_default_not_null = !wc.nullable && wc.default.is_none() && !wc.auto_increment;
+                let no_default_not_null =
+                    !wc.nullable && wc.default.is_none() && !wc.auto_increment && wc.generated.is_none();
                 let loss = if no_default_not_null {
                     Some(format!(
                         "adds NOT NULL column {t}.{} with no default; it fails on a table with rows",
@@ -535,8 +586,9 @@ fn rebuild<D: Dialect>(w: &Table, h: &Table) -> Vec<String> {
 
     let mut into = String::new();
     let mut from = String::new();
-    for wc in &w.columns {
-        let src = if h.column(&wc.name).is_some() {
+    // A generated column fills itself in the new table.
+    for wc in w.columns.iter().filter(|c| c.generated.is_none()) {
+        let src = if h.column(&wc.name).is_some_and(|hc| hc.generated.is_none()) {
             Some(wc.name.as_str())
         } else {
             wc.renamed_from.as_deref().filter(|old| h.column(old).is_some())
@@ -585,6 +637,7 @@ mod tests {
             auto_increment: false,
             default: None,
             renamed_from: None,
+            generated: None,
         }
     }
 
@@ -632,6 +685,8 @@ mod tests {
             unique: true,
             predicate: None,
             full_text: false,
+            using: None,
+            descending: Vec::new(),
         });
         let plan = diff::<Postgres>(&[w], &[], false);
         assert_eq!(plan.changes.len(), 2);
@@ -760,6 +815,8 @@ mod tests {
             unique: false,
             predicate: None,
             full_text: false,
+            using: None,
+            descending: Vec::new(),
         });
         let plan = diff::<Postgres>(
             &[table("t", vec![pk(), col("x", ColumnType::Text, true)])],
@@ -822,6 +879,8 @@ mod tests {
             unique: true,
             predicate: Some(p.into()),
             full_text: false,
+            using: None,
+            descending: Vec::new(),
         };
         let mut w = table("t", vec![pk(), col("e", ColumnType::Text, false)]);
         w.indexes.push(ix("deleted_at IS NULL"));
