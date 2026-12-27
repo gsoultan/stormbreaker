@@ -2,7 +2,7 @@
 //! tables and writes `#[derive(Model)]` source for them.
 //!
 //! ```text
-//! cargo install --path stormbreaker-cli
+//! cargo install stormbreaker-cli
 //! stormbreaker import --url postgres://app@localhost/shop --out src/models.rs
 //! ```
 //!

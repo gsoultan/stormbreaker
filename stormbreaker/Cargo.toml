@@ -7,6 +7,15 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+documentation = "https://docs.rs/stormbreaker"
+readme = "../README.md"
+keywords = ["orm", "database", "sql", "postgres", "mysql"]
+categories = ["database"]
+
+[package.metadata.docs.rs]
+# Every back end and the async drivers; the check-* features are left out,
+# since they reach a dev database at build time.
+features = ["sqlite", "postgres", "mysql", "cassandra", "mongo", "redis", "kinetio"]
 
 [features]
 default = ["sqlite"]

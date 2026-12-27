@@ -7,6 +7,9 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+readme = "../README.md"
+keywords = ["orm", "database", "migrations", "cli"]
+categories = ["command-line-utilities", "database"]
 
 [[bin]]
 name = "stormbreaker"
