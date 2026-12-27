@@ -1068,16 +1068,12 @@ impl<M: Model> Select<M> {
         db: &E,
         col: Col<M, T>,
     ) -> Result<Vec<(T, i64)>> {
-        let (sql, args) = self.build::<E::Dialect>(Kind::CountBy(col.index), &[])?;
-        db.query(&sql, &args)?
-            .into_iter()
-            .map(|r| {
-                let mut it = r.into_iter();
-                let v = it.next().ok_or(Error::NotFound)?;
-                let n = it.next().ok_or(Error::NotFound)?;
-                Ok((T::from_value(v)?, i64::from_value(n)?))
-            })
-            .collect()
+        let (sql, args) = self.count_by_stmt::<E::Dialect, T>(col)?;
+        db.query(&sql, &args)?.into_iter().map(count_pair).collect()
+    }
+
+    pub(crate) fn count_by_stmt<D: Dialect, T>(&self, col: Col<M, T>) -> Result<Stmt> {
+        self.build::<D>(Kind::CountBy(col.index), &[])
     }
 
     /// Only the given columns of each matching row, decoded as a value or a
@@ -1240,6 +1236,14 @@ pub(crate) fn scalar_count(rows: Vec<crate::value::Row>) -> Result<i64> {
         .and_then(|r| r.into_iter().next())
         .ok_or(Error::NotFound)?;
     Ok(i64::from_value(v)?)
+}
+
+/// One row of a `GROUP BY` count: the value and how many rows hold it.
+pub(crate) fn count_pair<T: SqlType>(r: crate::value::Row) -> Result<(T, i64)> {
+    let mut it = r.into_iter();
+    let v = it.next().ok_or(Error::NotFound)?;
+    let n = it.next().ok_or(Error::NotFound)?;
+    Ok((T::from_value(v)?, i64::from_value(n)?))
 }
 
 fn and(a: Option<Expr>, b: Expr) -> Expr {

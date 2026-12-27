@@ -99,6 +99,14 @@ pub async fn shared<DB: AsyncDatabase>(db: &DB) {
         q.project_async(db, (Note::SLUG, Note::STARS)).await.unwrap()[0],
         ("c".to_string(), 5)
     );
+    assert_eq!(
+        Note::query()
+            .filter(Note::STARS.lt(5))
+            .count_by_async(db, Note::STARS)
+            .await
+            .unwrap(),
+        [(1, 1), (2, 1), (3, 1)]
+    );
     assert!(!Note::query()
         .filter(Note::STARS.gt(100))
         .exists_async(db)
