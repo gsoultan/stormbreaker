@@ -21,9 +21,11 @@ A compile-time ORM for Rust — a port of [storm](https://github.com/gsoultan/st
 
 ## Status
 
-**Phases 1 to 4 of the port.** PostgreSQL and MySQL/MariaDB (both on
-[dbio](https://github.com/gsoultan/dbio)) and SQLite (on rusqlite) at run
-time, with guarded migrations on all three. Upsert, bulk insert, soft delete, row locking, foreign keys,
+**Every phase of the port plan, released as 0.1.0.** PostgreSQL and
+MySQL/MariaDB (both on [dbio](https://github.com/gsoultan/dbio)) and SQLite
+(on rusqlite) at run time, with guarded migrations on all three; MongoDB,
+Cassandra and ScyllaDB as back ends, Redis as the query cache's store, and
+sharding. Upsert, bulk insert, soft delete, row locking, foreign keys,
 CHECK constraints and defaults, full-text search, dirty tracking, aggregates,
 relations (including many-to-many), two-table joins, projections, grouping
 with `HAVING`, unions, raw SQL with `sql!` (optionally checked against a
@@ -37,7 +39,7 @@ for what is ported, what is next, and how storm's design maps to Rust.
 
 ```toml
 [dependencies]
-stormbreaker = { git = "https://github.com/gsoultan/stormbreaker", features = ["sqlite"] }
+stormbreaker = { version = "0.1", features = ["sqlite"] }
 ```
 
 ```rust
@@ -328,7 +330,7 @@ Go and Rust. There is no fan-out and no cross-shard transaction:
 anything a model cannot state:
 
 ```text
-cargo install --path stormbreaker-cli
+cargo install stormbreaker-cli
 stormbreaker import --url postgres://app@localhost/shop --out src/models.rs
 ```
 
