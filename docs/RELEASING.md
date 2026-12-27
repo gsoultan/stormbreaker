@@ -29,10 +29,22 @@ A published version cannot be replaced or deleted, only yanked
 
 ## One-time setup
 
-- **crates.io token.** On crates.io, Account Settings → API Tokens → New
-  Token, with the `publish-new` and `publish-update` scopes (`publish-new`
-  is only needed for the first release). Save it in the repository under
-  Settings → Secrets and variables → Actions as `CARGO_REGISTRY_TOKEN`.
+- **Trusted publishing.** The workflow holds no crates.io token: it gets a
+  short-lived one through GitHub's OIDC. On crates.io, for each of
+  `stormbreaker-macros`, `stormbreaker` and `stormbreaker-cli`, open the
+  crate's Settings → Trusted Publishing → Add, and enter:
+
+  | field | value |
+  | :--- | :--- |
+  | Publisher | GitHub |
+  | Repository owner | `gsoultan` |
+  | Repository name | `stormbreaker` |
+  | Workflow filename | `release.yml` |
+  | Environment | `crates-io` |
+
+  A brand-new crate cannot have a trusted publisher until it exists, so a
+  new crate added to the workspace needs its first version published by hand
+  (`cargo publish -p <crate>` with a personal token) before this works.
 - **Optional approval gate.** The workflow runs in the `crates-io`
   environment, which GitHub creates on its first run. Under Settings →
   Environments → crates-io you can add yourself as a required reviewer, so
