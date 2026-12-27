@@ -5,7 +5,7 @@ name: release
 # match the version in Cargo.toml's [workspace.package]. No stored token:
 # crates.io trusted publishing trades the job's GitHub OIDC token for a
 # short-lived crates.io token, which is revoked when the job ends. Each crate
-# must list this repository, release.yml and the crates-io environment as a
+# must list this repository, release.yml and the release environment as a
 # trusted publisher on crates.io. See docs/RELEASING.md.
 
 on:
@@ -25,7 +25,7 @@ concurrency:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    environment: crates-io
+    environment: release
     steps:
       - uses: actions/checkout@v4
         with:

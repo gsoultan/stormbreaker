@@ -40,14 +40,14 @@ A published version cannot be replaced or deleted, only yanked
   | Repository owner | `gsoultan` |
   | Repository name | `stormbreaker` |
   | Workflow filename | `release.yml` |
-  | Environment | `crates-io` |
+  | Environment | `release` |
 
   A brand-new crate cannot have a trusted publisher until it exists, so a
   new crate added to the workspace needs its first version published by hand
   (`cargo publish -p <crate>` with a personal token) before this works.
-- **Optional approval gate.** The workflow runs in the `crates-io`
+- **Optional approval gate.** The workflow runs in the `release`
   environment, which GitHub creates on its first run. Under Settings →
-  Environments → crates-io you can add yourself as a required reviewer, so
+  Environments → release you can add yourself as a required reviewer, so
   every publish waits for a click, and limit it to `v*` tags.
 
 ## By hand
