@@ -440,7 +440,9 @@ fn read_col(row: &dbio_postgres::Row<'_>, i: usize) -> Result<Value> {
             oid::FLOAT4_ARRAY => array_value(Elem::Real, row.get::<Vec<f32>, _>(i).map_err(map_err)?),
             oid::FLOAT8_ARRAY => array_value(Elem::Double, row.get::<Vec<f64>, _>(i).map_err(map_err)?),
             oid::TEXT_ARRAY | oid::VARCHAR_ARRAY => {
-                array_value(Elem::Text, row.get::<Vec<String>, _>(i).map_err(map_err)?)
+                // The strings are moved in, not copied.
+                let items: Vec<String> = row.get(i).map_err(map_err)?;
+                Value::Array(Elem::Text, items.into_iter().map(Value::Text).collect())
             }
             oid::UUID_ARRAY => {
                 let us: Vec<PgUuid> = row.get(i).map_err(map_err)?;
