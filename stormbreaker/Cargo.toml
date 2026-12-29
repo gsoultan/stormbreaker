@@ -42,7 +42,7 @@ check-sqlite = ["stormbreaker-macros/check-sqlite"]
 check-postgres = ["stormbreaker-macros/check-postgres"]
 
 [dependencies]
-stormbreaker-macros = { path = "../stormbreaker-macros", version = "0.1.0" }
+stormbreaker-macros = { path = "../stormbreaker-macros", version = "0.2.0" }
 dbio-postgres = { version = "0.2.0", default-features = false, optional = true }
 dbio-mysql = { version = "0.2.0", default-features = false, features = ["rsa"], optional = true }
 dbio-cassandra = { version = "0.2.0", default-features = false, optional = true }
