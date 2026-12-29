@@ -194,18 +194,18 @@ dependencies = [
 
 [[package]]
 name = "dbio-cassandra"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e0fc3f00800d7882ed099eec4da8c9dc9f5efb57c8806b915c65a19bc3402c2"
+checksum = "5cc935f5311356ed044b889c42a79aa4c9d07ffd1c5bec090f94d12074acc707"
 dependencies = [
  "dbio-core",
 ]
 
 [[package]]
 name = "dbio-core"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76a2b06c484f541e24f3d220cd242083ab44bf46e7576dbae3bcf8a3c372bf9e"
+checksum = "cca6a4663e55cc404917303d9726a88cfe612e7796cafb65a50d2ed37ca18325"
 dependencies = [
  "getrandom 0.2.17",
  "kinetio",
@@ -213,9 +213,9 @@ dependencies = [
 
 [[package]]
 name = "dbio-mongo"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "089eda861c816375e09ddbcf31ddd3d58fd36b201321ed597a247fedd728dcb1"
+checksum = "1cbb7d87f5f47d0d6f7cfd1238ac1086b071c5f1a4e9c6e4bc29ac6ce0fc9cec"
 dependencies = [
  "dbio-core",
  "hmac",
@@ -226,9 +226,9 @@ dependencies = [
 
 [[package]]
 name = "dbio-mysql"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e4361ee9f4c00fd1ec687d679bb97f104824a0eb507b893ffe7373b64d6628ef"
+checksum = "27439a2878b11872b6132b0dcb831742d4f8b63e81dcbdde2301ed00d53a35c0"
 dependencies = [
  "dbio-core",
  "hmac",
@@ -241,9 +241,9 @@ dependencies = [
 
 [[package]]
 name = "dbio-postgres"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e37e3fdfe5fd54fc919ab720a22006d38953a93414741e586438f7ed6763280e"
+checksum = "eff3d565eec82ef091e689042bac23e1418ce30fa064e15f55dde19aa85a119a"
 dependencies = [
  "dbio-core",
  "hmac",
@@ -253,9 +253,9 @@ dependencies = [
 
 [[package]]
 name = "dbio-redis"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6b791e0f8d198b134b5dc7f76546e9c7ef0efaf09fd815465beaabd412ed42f8"
+checksum = "f67722f0c4dfa0ce20046ca12e675313a0f6ad33ab042fd5fd454986fe960941"
 dependencies = [
  "dbio-core",
 ]

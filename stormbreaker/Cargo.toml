@@ -43,12 +43,12 @@ check-postgres = ["stormbreaker-macros/check-postgres"]
 
 [dependencies]
 stormbreaker-macros = { path = "../stormbreaker-macros", version = "0.1.0" }
-dbio-postgres = { version = "0.1.1", default-features = false, optional = true }
-dbio-mysql = { version = "0.1.1", default-features = false, features = ["rsa"], optional = true }
-dbio-cassandra = { version = "0.1.1", default-features = false, optional = true }
-dbio-mongo = { version = "0.1.1", default-features = false, optional = true }
-dbio-redis = { version = "0.1.1", default-features = false, optional = true }
-dbio-core = { version = "0.1.1", optional = true }
+dbio-postgres = { version = "0.2.0", default-features = false, optional = true }
+dbio-mysql = { version = "0.2.0", default-features = false, features = ["rsa"], optional = true }
+dbio-cassandra = { version = "0.2.0", default-features = false, optional = true }
+dbio-mongo = { version = "0.2.0", default-features = false, optional = true }
+dbio-redis = { version = "0.2.0", default-features = false, optional = true }
+dbio-core = { version = "0.2.0", optional = true }
 rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
