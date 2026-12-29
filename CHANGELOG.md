@@ -3,6 +3,10 @@
 All three crates (`stormbreaker`, `stormbreaker-macros`, `stormbreaker-cli`)
 share one version and are released together.
 
+## Unreleased
+
+- On dbio 0.2.0 (all six drivers), with kinetio still on the 0.3 line.
+
 ## 0.1.0 — first release on crates.io
 
 The whole port plan in [docs/PORT-PLAN.md](docs/PORT-PLAN.md):
