@@ -21,7 +21,7 @@ A compile-time ORM for Rust — a port of [storm](https://github.com/gsoultan/st
 
 ## Status
 
-**Every phase of the port plan, released as 0.1.0.** PostgreSQL and
+**Every phase of the port plan, released as 0.2.0.** PostgreSQL and
 MySQL/MariaDB (both on [dbio](https://github.com/gsoultan/dbio)) and SQLite
 (on rusqlite) at run time, with guarded migrations on all three; MongoDB,
 Cassandra and ScyllaDB as back ends, Redis as the query cache's store, and
@@ -39,7 +39,7 @@ for what is ported, what is next, and how storm's design maps to Rust.
 
 ```toml
 [dependencies]
-stormbreaker = { version = "0.1", features = ["sqlite"] }
+stormbreaker = { version = "0.2", features = ["sqlite"] }
 ```
 
 ```rust
