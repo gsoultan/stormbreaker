@@ -62,6 +62,8 @@ pub mod query;
 pub mod raw;
 pub mod schema;
 pub mod shard;
+#[cfg(feature = "talus")]
+pub mod talus;
 pub mod value;
 
 pub use error::{ConstraintError, ConstraintKind, DecodeError, Error, Result};

@@ -6,6 +6,12 @@ share one version and are released together.
 ## Unreleased
 
 - On dbio 0.2.0 (all six drivers), with kinetio still on the 0.3 line.
+- TalusDB as a back end (feature `talus`, `stormbreaker::talus::TalusDb`):
+  an embedded store for rows written once and read by time, such as an
+  audit log. Inserts, filters on fields, time ranges, newest-first reads
+  with ties in order, counts, and deletes by age; updates are refused.
+  TalusDB is a git dependency until it is on crates.io, so a release
+  with this feature waits for that.
 
 ## 0.1.0 — first release on crates.io
 
