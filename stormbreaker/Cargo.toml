@@ -30,6 +30,9 @@ mysql = ["dep:dbio-mysql", "dep:dbio-core"]
 cassandra = ["dep:dbio-cassandra"]
 # MongoDB 4.2+ as a back end, through dbio-mongo.
 mongo = ["dep:dbio-mongo"]
+# TaloraDB, embedded, as a back end for records written once and read by
+# time, such as an audit log. Needs Rust 1.89.
+talora = ["dep:talora"]
 # Redis (and Valkey) as the query cache's store, through dbio-redis.
 redis = ["dep:dbio-redis"]
 # The async drivers on the kinetio runtime (Linux, macOS, Windows):
@@ -49,6 +52,9 @@ dbio-cassandra = { version = "0.2.2", default-features = false, optional = true 
 dbio-mongo = { version = "0.2.2", default-features = false, optional = true }
 dbio-redis = { version = "0.2.2", default-features = false, optional = true }
 dbio-core = { version = "0.2.2", optional = true }
+# Not on crates.io yet: a release with `talora` waits until it is
+# (github.com/gsoultan/taloradb/pull/31).
+talora = { git = "https://github.com/gsoultan/taloradb", rev = "46a2bc5f4a00bb4306e5a67cebe20ed76778bb18", default-features = false, optional = true }
 rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"

@@ -24,7 +24,7 @@ A compile-time ORM for Rust — a port of [storm](https://github.com/gsoultan/st
 **Every phase of the port plan, released as 0.2.0.** PostgreSQL and
 MySQL/MariaDB (both on [dbio](https://github.com/gsoultan/dbio)) and SQLite
 (on rusqlite) at run time, with guarded migrations on all three; MongoDB,
-Cassandra and ScyllaDB as back ends, Redis as the query cache's store, and
+Cassandra, ScyllaDB and (unreleased) embedded TaloraDB as back ends, Redis as the query cache's store, and
 sharding. Upsert, bulk insert, soft delete, row locking, foreign keys,
 CHECK constraints and defaults, full-text search, dirty tracking, aggregates,
 relations (including many-to-many), two-table joins, projections, grouping
