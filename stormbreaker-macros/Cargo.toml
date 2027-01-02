@@ -20,7 +20,7 @@ proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", features = ["full"] }
 rusqlite = { version = "0.44", features = ["bundled"], optional = true }
-dbio-postgres = { version = "0.2.0", default-features = false, optional = true }
+dbio-postgres = { version = "0.2.2", default-features = false, optional = true }
 
 [features]
 # Check `sql!` statements at compile time against the database that
