@@ -204,7 +204,7 @@ fn from_decimal128(b: [u8; 16]) -> Option<rust_decimal::Decimal> {
         coefficient = coefficient.checked_mul(10)?;
         scale += 1;
     }
-    while scale > 28 && coefficient % 10 == 0 && coefficient != 0 {
+    while scale > 28 && coefficient.is_multiple_of(10) && coefficient != 0 {
         coefficient /= 10;
         scale -= 1;
     }

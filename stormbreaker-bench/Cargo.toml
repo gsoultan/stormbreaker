@@ -5,7 +5,7 @@ name = "stormbreaker-bench"
 description = "stormbreaker measured against sqlx, diesel and sea-orm on PostgreSQL."
 version = "0.0.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.87"
 license = "MIT"
 publish = false
 
