@@ -66,7 +66,7 @@
 use std::path::Path;
 
 use chrono::{DateTime, TimeZone, Utc};
-use talora::{Filter, Query, Reader, Talus, WriteBatch};
+use talora::{Filter, Query, Reader, Talora, WriteBatch};
 
 /// TaloraDB's own options, for [`TaloraDb::open_with`].
 pub use talora::{Durability, Options};
@@ -86,7 +86,7 @@ const SEVERITY: u8 = 0;
 
 /// Where the rows are read from: the writer itself, or a reader beside it.
 enum Handle {
-    Write(Talus),
+    Write(Talora),
     Read(Box<Reader>),
 }
 
@@ -127,7 +127,7 @@ impl TaloraDb {
     /// retention, if set there, runs beside the deletes made here.
     pub fn open_with(dir: impl AsRef<Path>, options: Options) -> Result<Self> {
         let durability = options.durability;
-        let db = Talus::open_with(talora::RealEnv::new(), dir.as_ref(), options).map_err(driver)?;
+        let db = Talora::open_with(talora::RealEnv::new(), dir.as_ref(), options).map_err(driver)?;
         Ok(TaloraDb {
             handle: Handle::Write(db),
             durability,
@@ -181,7 +181,7 @@ impl TaloraDb {
         models.iter().try_for_each(|t| Layout::of(t).map(|_| ()))
     }
 
-    fn writer(&self, what: &str) -> Result<&Talus> {
+    fn writer(&self, what: &str) -> Result<&Talora> {
         match &self.handle {
             Handle::Write(db) => Ok(db),
             Handle::Read(_) => Err(unsupported(format!("{what} on a read-only TaloraDB handle"))),

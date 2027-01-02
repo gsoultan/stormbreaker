@@ -52,9 +52,9 @@ dbio-cassandra = { version = "0.2.2", default-features = false, optional = true 
 dbio-mongo = { version = "0.2.2", default-features = false, optional = true }
 dbio-redis = { version = "0.2.2", default-features = false, optional = true }
 dbio-core = { version = "0.2.2", optional = true }
-# Not on crates.io yet: a release with `talora` waits until it is. The
-# crate inside github.com/gsoultan/taloradb is still named `talus`.
-talora = { package = "talus", git = "https://github.com/gsoultan/taloradb", default-features = false, optional = true }
+# Not on crates.io yet: a release with `talora` waits until it is
+# (github.com/gsoultan/taloradb/pull/31).
+talora = { git = "https://github.com/gsoultan/taloradb", rev = "46a2bc5f4a00bb4306e5a67cebe20ed76778bb18", default-features = false, optional = true }
 rusqlite = { version = "0.44", features = ["bundled"], optional = true }
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"

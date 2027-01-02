@@ -1028,7 +1028,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "stormbreaker-macros",
- "talus",
+ "talora",
  "uuid",
 ]
 
@@ -1073,30 +1073,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "talus"
+name = "talora"
 version = "0.2.2"
-source = "git+https://github.com/gsoultan/taloradb#ad898b08511c0ad626dc127f564f0df555d87f26"
+source = "git+https://github.com/gsoultan/taloradb?rev=46a2bc5f4a00bb4306e5a67cebe20ed76778bb18#46a2bc5f4a00bb4306e5a67cebe20ed76778bb18"
 dependencies = [
  "bytehunt",
  "looma",
- "talus-env",
- "talus-format",
- "talus-ship",
- "talus-wal",
+ "talora-env",
+ "talora-format",
+ "talora-ship",
+ "talora-wal",
 ]
 
 [[package]]
-name = "talus-env"
+name = "talora-env"
 version = "0.2.2"
-source = "git+https://github.com/gsoultan/taloradb#ad898b08511c0ad626dc127f564f0df555d87f26"
+source = "git+https://github.com/gsoultan/taloradb?rev=46a2bc5f4a00bb4306e5a67cebe20ed76778bb18#46a2bc5f4a00bb4306e5a67cebe20ed76778bb18"
 dependencies = [
  "rustix",
 ]
 
 [[package]]
-name = "talus-format"
+name = "talora-format"
 version = "0.2.2"
-source = "git+https://github.com/gsoultan/taloradb#ad898b08511c0ad626dc127f564f0df555d87f26"
+source = "git+https://github.com/gsoultan/taloradb?rev=46a2bc5f4a00bb4306e5a67cebe20ed76778bb18#46a2bc5f4a00bb4306e5a67cebe20ed76778bb18"
 dependencies = [
  "bytehunt",
  "bytesum",
@@ -1105,22 +1105,22 @@ dependencies = [
 ]
 
 [[package]]
-name = "talus-ship"
+name = "talora-ship"
 version = "0.2.2"
-source = "git+https://github.com/gsoultan/taloradb#ad898b08511c0ad626dc127f564f0df555d87f26"
+source = "git+https://github.com/gsoultan/taloradb?rev=46a2bc5f4a00bb4306e5a67cebe20ed76778bb18#46a2bc5f4a00bb4306e5a67cebe20ed76778bb18"
 dependencies = [
  "bytesum",
  "lz4",
- "talus-wal",
+ "talora-wal",
 ]
 
 [[package]]
-name = "talus-wal"
+name = "talora-wal"
 version = "0.2.2"
-source = "git+https://github.com/gsoultan/taloradb#ad898b08511c0ad626dc127f564f0df555d87f26"
+source = "git+https://github.com/gsoultan/taloradb?rev=46a2bc5f4a00bb4306e5a67cebe20ed76778bb18#46a2bc5f4a00bb4306e5a67cebe20ed76778bb18"
 dependencies = [
  "bytesum",
- "talus-env",
+ "talora-env",
 ]
 
 [[package]]
