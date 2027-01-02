@@ -1,10 +1,10 @@
-//! TalusDB as a back end. Runs everywhere: the store is a folder.
+//! TaloraDB as a back end. Runs everywhere: the store is a folder.
 
-#![cfg(feature = "talus")]
+#![cfg(feature = "talora")]
 
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use stormbreaker::prelude::*;
-use stormbreaker::talus::TalusDb;
+use stormbreaker::talora::TaloraDb;
 use stormbreaker::{Error, Select};
 
 #[derive(Model, Debug, Clone, PartialEq)]
@@ -81,7 +81,7 @@ struct Dir(std::path::PathBuf);
 
 impl Dir {
     fn new() -> Self {
-        let p = std::env::temp_dir().join(format!("stormbreaker-talus-{}", uuid::Uuid::new_v4()));
+        let p = std::env::temp_dir().join(format!("stormbreaker-talora-{}", uuid::Uuid::new_v4()));
         Dir(p)
     }
 }
@@ -111,8 +111,8 @@ fn ids(rows: &[Event]) -> Vec<&str> {
     rows.iter().map(|e| e.id.as_str()).collect()
 }
 
-fn seeded(dir: &Dir) -> TalusDb {
-    let db = TalusDb::open(&dir.0).expect("open");
+fn seeded(dir: &Dir) -> TaloraDb {
+    let db = TaloraDb::open(&dir.0).expect("open");
     db.migrate(&[Event::TABLE, Reading::TABLE]).expect("migrate");
     let mut rows = vec![
         event("a", 1, "user.add", Some("t1")),
@@ -234,7 +234,7 @@ fn counts_finds_and_gets() {
 #[test]
 fn keeps_every_field_type_and_runs_hooks() {
     let dir = Dir::new();
-    let db = TalusDb::open(&dir.0).expect("open");
+    let db = TaloraDb::open(&dir.0).expect("open");
     let mut r = Reading {
         id: uuid::Uuid::from_u128(7),
         at: at(10) + Duration::nanoseconds(123),
@@ -275,7 +275,7 @@ fn keeps_every_field_type_and_runs_hooks() {
 #[test]
 fn deletes_by_time_only() {
     let dir = Dir::new();
-    let db = TalusDb::open(&dir.0).expect("open");
+    let db = TaloraDb::open(&dir.0).expect("open");
     let old = Utc.with_ymd_and_hms(2020, 1, 1, 0, 0, 0).single().expect("a time");
     let mut rows: Vec<Event> = (0..10)
         .map(|i| Event {
@@ -318,7 +318,7 @@ fn reads_beside_the_writer() {
     let dir = Dir::new();
     let db = seeded(&dir);
     db.flush().expect("flush");
-    let reader = TalusDb::read_only(&dir.0).expect("reader");
+    let reader = TaloraDb::read_only(&dir.0).expect("reader");
     assert!(reader.is_read_only());
     assert_eq!(reader.count(&Event::query()).expect("count"), 6);
     let mut more = event("g", 6, "user.add", None);
@@ -327,9 +327,9 @@ fn reads_beside_the_writer() {
     assert_eq!(reader.count(&Event::query()).expect("count"), 7);
     assert!(matches!(reader.insert(&mut more), Err(Error::Unsupported(_))));
     // One writer at a time.
-    assert!(matches!(TalusDb::open(&dir.0), Err(Error::Driver(_))));
+    assert!(matches!(TaloraDb::open(&dir.0), Err(Error::Driver(_))));
     db.close().expect("close");
-    let again = TalusDb::open(&dir.0).expect("reopen");
+    let again = TaloraDb::open(&dir.0).expect("reopen");
     assert_eq!(again.count(&Event::query()).expect("count"), 7);
     assert!(again.disk_bytes() > 0);
 }
@@ -337,7 +337,7 @@ fn reads_beside_the_writer() {
 #[test]
 fn refuses_what_it_cannot_keep() {
     let dir = Dir::new();
-    let db = TalusDb::open(&dir.0).expect("open");
+    let db = TaloraDb::open(&dir.0).expect("open");
     assert!(matches!(db.migrate(&[NoTime::TABLE]), Err(Error::Unsupported(_))));
     assert!(matches!(db.migrate(&[Blob::TABLE]), Err(Error::Unsupported(_))));
     let mut c = Counter { id: 0, at: at(0) };

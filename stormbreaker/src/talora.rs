@@ -1,16 +1,16 @@
-//! TalusDB as a back end (feature `talus`): an embedded store for records
+//! TaloraDB as a back end (feature `talora`): an embedded store for records
 //! that are written once, read by time and fields, and dropped when they
 //! age out, such as an audit log.
 //!
-//! TalusDB is a back end, not a dialect: there is no SQL and no server. The
-//! database is a folder that one program opens for writing ([`TalusDb`]),
-//! while any number of others may read it ([`TalusDb::read_only`]). The
-//! same models and typed queries are lowered to TalusDB's rows and filters:
+//! TaloraDB is a back end, not a dialect: there is no SQL and no server. The
+//! database is a folder that one program opens for writing ([`TaloraDb`]),
+//! while any number of others may read it ([`TaloraDb::read_only`]). The
+//! same models and typed queries are lowered to TaloraDB's rows and filters:
 //!
 //! ```ignore
-//! use stormbreaker::talus::TalusDb;
+//! use stormbreaker::talora::TaloraDb;
 //!
-//! let db = TalusDb::open("/var/lib/app/audit")?;
+//! let db = TaloraDb::open("/var/lib/app/audit")?;
 //! db.migrate(&[Event::TABLE])?;                  // checks the models fit
 //! db.insert(&mut Event { id: new_id(), time: Utc::now(), action: "user.add".into(), team: None })?;
 //! let last: Vec<Event> = db.all(
@@ -25,20 +25,20 @@
 //! # How a model maps
 //!
 //! - Every model needs a **time column**: its first `NOT NULL` timestamp
-//!   (`chrono::DateTime<Utc>`). That is the row's TalusDB timestamp, in
+//!   (`chrono::DateTime<Utc>`). That is the row's TaloraDB timestamp, in
 //!   nanoseconds since 1970, so a time before 1970 or after 2262 is refused.
-//! - A table is a TalusDB source, so several models can share one folder.
+//! - A table is a TaloraDB source, so several models can share one folder.
 //! - Every other column is a field, and a NULL leaves the field out. Fields
 //!   hold booleans, integers (`i16`, `i32`, `i64`), floats (`f32`, `f64`),
 //!   text (`String`, bounded or not, `Uuid` as its hyphenated text and JSON
 //!   as its text) and timestamps (nanoseconds). Bytes, decimals, dates,
-//!   arrays and full-text columns are refused by [`TalusDb::migrate`] and by
+//!   arrays and full-text columns are refused by [`TaloraDb::migrate`] and by
 //!   every call.
 //! - Keys the database generates (`auto_increment`) are refused: supply the
 //!   key, such as a UUID v7. Nothing is unique: the store does not check
 //!   keys, so a key written twice is two rows.
 //! - Soft delete, foreign keys, CHECK constraints and indexes are not kept.
-//!   TalusDB indexes every field itself.
+//!   TaloraDB indexes every field itself.
 //!
 //! # What the queries can say
 //!
@@ -53,7 +53,7 @@
 //!   between rows of the same time. With no order, oldest first.
 //! - `limit` and `offset`, `count`, `exists`, `find` and `get` by key.
 //! - Deletes: only by time, older than a cut-off (`lt` or `le` on the time
-//!   column, nothing else), and `delete_all`. TalusDB deletes whole files, so
+//!   column, nothing else), and `delete_all`. TaloraDB deletes whole files, so
 //!   a few rows older than the cut-off that share a file with newer ones may
 //!   stay until a later delete covers them. Filter reads by time as well
 //!   when that matters.
@@ -66,10 +66,10 @@
 use std::path::Path;
 
 use chrono::{DateTime, TimeZone, Utc};
-use talus::{Filter, Query, Reader, Talus, WriteBatch};
+use talora::{Filter, Query, Reader, Talus, WriteBatch};
 
-/// TalusDB's own options, for [`TalusDb::open_with`].
-pub use talus::{Durability, Options};
+/// TaloraDB's own options, for [`TaloraDb::open_with`].
+pub use talora::{Durability, Options};
 
 use crate::aio::Offline;
 use crate::dialect::Postgres;
@@ -90,23 +90,23 @@ enum Handle {
     Read(Box<Reader>),
 }
 
-/// A TalusDB folder, open for writing (or, from [`TalusDb::read_only`], for
+/// A TaloraDB folder, open for writing (or, from [`TaloraDb::read_only`], for
 /// reading only). Share it behind an `Arc`: every call takes `&self`.
-pub struct TalusDb {
+pub struct TaloraDb {
     handle: Handle,
     durability: Durability,
 }
 
-impl std::fmt::Debug for TalusDb {
+impl std::fmt::Debug for TaloraDb {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.handle {
-            Handle::Write(_) => f.write_str("TalusDb(write)"),
-            Handle::Read(_) => f.write_str("TalusDb(read only)"),
+            Handle::Write(_) => f.write_str("TaloraDb(write)"),
+            Handle::Read(_) => f.write_str("TaloraDb(read only)"),
         }
     }
 }
 
-fn driver(e: talus::Error) -> Error {
+fn driver(e: talora::Error) -> Error {
     Error::Driver(Box::new(e))
 }
 
@@ -114,8 +114,8 @@ fn unsupported(what: impl Into<String>) -> Error {
     Error::Unsupported(what.into())
 }
 
-impl TalusDb {
-    /// Opens (or creates) the database in `dir` for writing, with TalusDB's
+impl TaloraDb {
+    /// Opens (or creates) the database in `dir` for writing, with TaloraDB's
     /// default options. Only one program can have a folder open for writing:
     /// a second open fails until the first is closed.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
@@ -123,12 +123,12 @@ impl TalusDb {
     }
 
     /// Opens (or creates) the database in `dir` for writing, with `options`.
-    /// Writes return as [`Options::durability`] says; TalusDB's own
+    /// Writes return as [`Options::durability`] says; TaloraDB's own
     /// retention, if set there, runs beside the deletes made here.
     pub fn open_with(dir: impl AsRef<Path>, options: Options) -> Result<Self> {
         let durability = options.durability;
-        let db = Talus::open_with(talus::RealEnv::new(), dir.as_ref(), options).map_err(driver)?;
-        Ok(TalusDb {
+        let db = Talus::open_with(talora::RealEnv::new(), dir.as_ref(), options).map_err(driver)?;
+        Ok(TaloraDb {
             handle: Handle::Write(db),
             durability,
         })
@@ -139,7 +139,7 @@ impl TalusDb {
     /// up to its start. Inserts and deletes are refused.
     pub fn read_only(dir: impl AsRef<Path>) -> Result<Self> {
         let r = Reader::open(dir).map_err(driver)?;
-        Ok(TalusDb {
+        Ok(TaloraDb {
             handle: Handle::Read(Box::new(r)),
             durability: Durability::Written,
         })
@@ -184,12 +184,12 @@ impl TalusDb {
     fn writer(&self, what: &str) -> Result<&Talus> {
         match &self.handle {
             Handle::Write(db) => Ok(db),
-            Handle::Read(_) => Err(unsupported(format!("{what} on a read-only TalusDB handle"))),
+            Handle::Read(_) => Err(unsupported(format!("{what} on a read-only TaloraDB handle"))),
         }
     }
 
     /// Runs one scan on whichever handle this is.
-    fn scan(&self, q: &Query<'_>, f: impl FnMut(talus::Row<'_>) -> bool) -> Result<()> {
+    fn scan(&self, q: &Query<'_>, f: impl FnMut(talora::Row<'_>) -> bool) -> Result<()> {
         match &self.handle {
             Handle::Write(db) => {
                 let mut s = db.scanner();
@@ -336,7 +336,7 @@ impl TalusDb {
             None => return Err(unsupported("DELETE with no filter")),
             Some(_) => {
                 return Err(unsupported(format!(
-                    "{}: TalusDB deletes only by time: filter on {} with lt or le and nothing else",
+                    "{}: TaloraDB deletes only by time: filter on {} with lt or le and nothing else",
                     M::TABLE.name,
                     M::TABLE.columns[layout.time].name
                 )))
@@ -356,7 +356,7 @@ impl TalusDb {
     /// Refused: rows do not change once written.
     pub fn update<M: Model<Shard = Unsharded>>(&self, _q: &Select<M>, _set: Vec<crate::Assign<M>>) -> Result<u64> {
         Err(unsupported(format!(
-            "{}: UPDATE on TalusDB, whose rows do not change once written",
+            "{}: UPDATE on TaloraDB, whose rows do not change once written",
             M::TABLE.name
         )))
     }
@@ -423,12 +423,12 @@ fn hooks() -> Offline<Postgres> {
 fn key_of(t: &TableDef) -> Result<(usize, &'static ColumnDef)> {
     match t.primary_key() {
         Some((_, c)) if c.auto_increment => Err(unsupported(format!(
-            "{}.{}: TalusDB generates no keys; supply the key, such as a UUID v7",
+            "{}.{}: TaloraDB generates no keys; supply the key, such as a UUID v7",
             t.name, c.name
         ))),
         Some(k) => Ok(k),
         None => Err(unsupported(format!(
-            "{}: TalusDB needs a single-column primary key",
+            "{}: TaloraDB needs a single-column primary key",
             t.name
         ))),
     }
@@ -444,19 +444,19 @@ impl Layout {
         for c in t.columns {
             if c.soft_delete {
                 return Err(unsupported(format!(
-                    "{}.{}: soft delete on TalusDB, whose rows do not change once written",
+                    "{}.{}: soft delete on TaloraDB, whose rows do not change once written",
                     t.name, c.name
                 )));
             }
             if c.generated.is_some() {
                 return Err(unsupported(format!(
-                    "{}.{}: a generated column on TalusDB",
+                    "{}.{}: a generated column on TaloraDB",
                     t.name, c.name
                 )));
             }
             if !fits(c.ty) {
                 return Err(unsupported(format!(
-                    "{}.{}: TalusDB fields hold booleans, numbers, text and timestamps, not {:?}",
+                    "{}.{}: TaloraDB fields hold booleans, numbers, text and timestamps, not {:?}",
                     t.name, c.name, c.ty
                 )));
             }
@@ -465,7 +465,12 @@ impl Layout {
             .columns
             .iter()
             .position(|c| c.ty == ColumnType::Timestamp && !c.nullable)
-            .ok_or_else(|| unsupported(format!("{}: TalusDB needs a time column, a NOT NULL timestamp", t.name)))?;
+            .ok_or_else(|| {
+                unsupported(format!(
+                    "{}: TaloraDB needs a time column, a NOT NULL timestamp",
+                    t.name
+                ))
+            })?;
         Ok(Layout { time })
     }
 }
@@ -487,7 +492,7 @@ fn fits(ty: ColumnType) -> bool {
     )
 }
 
-/// A time as TalusDB's nanoseconds.
+/// A time as TaloraDB's nanoseconds.
 fn nanos(v: &Value) -> Result<u64> {
     let Value::Timestamp(t) = v else {
         return Err(unsupported(format!(
@@ -497,11 +502,11 @@ fn nanos(v: &Value) -> Result<u64> {
     };
     t.timestamp_nanos_opt()
         .and_then(|n| u64::try_from(n).ok())
-        .ok_or_else(|| unsupported(format!("{t}: TalusDB keeps times from 1970 to 2262")))
+        .ok_or_else(|| unsupported(format!("{t}: TaloraDB keeps times from 1970 to 2262")))
 }
 
 fn time_of(ts: u64) -> Result<DateTime<Utc>> {
-    let n = i64::try_from(ts).map_err(|_| unsupported(format!("a TalusDB time past 2262: {ts}")))?;
+    let n = i64::try_from(ts).map_err(|_| unsupported(format!("a TaloraDB time past 2262: {ts}")))?;
     Ok(Utc.timestamp_nanos(n))
 }
 
@@ -509,7 +514,7 @@ fn decode(column: &'static str, expected: &'static str, found: &Value) -> Error 
     Error::Decode(DecodeError::new(expected, found).in_column(column))
 }
 
-/// A value as a TalusDB field, owned, since the field borrows its text.
+/// A value as a TaloraDB field, owned, since the field borrows its text.
 enum Field {
     Int(i64),
     Float(f64),
@@ -536,7 +541,7 @@ impl Field {
             ),
             other => {
                 return Err(unsupported(format!(
-                    "{}: a {} in a TalusDB field",
+                    "{}: a {} in a TaloraDB field",
                     c.name,
                     other.kind_name()
                 )))
@@ -544,12 +549,12 @@ impl Field {
         }))
     }
 
-    fn value(&self) -> talus::Value<'_> {
+    fn value(&self) -> talora::Value<'_> {
         match self {
-            Field::Int(n) => talus::Value::Int(*n),
-            Field::Float(n) => talus::Value::Float(*n),
-            Field::Bool(b) => talus::Value::Bool(*b),
-            Field::Str(s) => talus::Value::Str(s.as_bytes()),
+            Field::Int(n) => talora::Value::Int(*n),
+            Field::Float(n) => talora::Value::Float(*n),
+            Field::Bool(b) => talora::Value::Bool(*b),
+            Field::Str(s) => talora::Value::Str(s.as_bytes()),
         }
     }
 }
@@ -572,7 +577,7 @@ fn push(batch: &mut WriteBatch, t: &TableDef, layout: &Layout, values: Vec<Value
 }
 
 /// A row read back, as the model's values in declaration order.
-fn row_of(t: &'static TableDef, layout: &Layout, r: &talus::Row<'_>) -> Result<Row> {
+fn row_of(t: &'static TableDef, layout: &Layout, r: &talora::Row<'_>) -> Result<Row> {
     t.columns
         .iter()
         .enumerate()
@@ -588,36 +593,36 @@ fn row_of(t: &'static TableDef, layout: &Layout, r: &talus::Row<'_>) -> Result<R
         .collect()
 }
 
-fn value_of(c: &'static ColumnDef, v: talus::Value<'_>) -> Result<Value> {
+fn value_of(c: &'static ColumnDef, v: talora::Value<'_>) -> Result<Value> {
     let found = match v {
-        talus::Value::Int(n) => Value::I64(n),
-        talus::Value::Float(n) => Value::F64(n),
-        talus::Value::Bool(b) => Value::Bool(b),
-        talus::Value::Str(s) => Value::Text(String::from_utf8_lossy(s).into_owned()),
+        talora::Value::Int(n) => Value::I64(n),
+        talora::Value::Float(n) => Value::F64(n),
+        talora::Value::Bool(b) => Value::Bool(b),
+        talora::Value::Str(s) => Value::Text(String::from_utf8_lossy(s).into_owned()),
     };
     let wrong = || decode(c.name, "a field of the column's type", &found);
     Ok(match (c.ty, v) {
-        (ColumnType::Bool, talus::Value::Bool(b)) => Value::Bool(b),
-        (ColumnType::SmallInt, talus::Value::Int(n)) => Value::I16(i16::try_from(n).map_err(|_| wrong())?),
-        (ColumnType::Int, talus::Value::Int(n)) => Value::I32(i32::try_from(n).map_err(|_| wrong())?),
-        (ColumnType::BigInt, talus::Value::Int(n)) => Value::I64(n),
+        (ColumnType::Bool, talora::Value::Bool(b)) => Value::Bool(b),
+        (ColumnType::SmallInt, talora::Value::Int(n)) => Value::I16(i16::try_from(n).map_err(|_| wrong())?),
+        (ColumnType::Int, talora::Value::Int(n)) => Value::I32(i32::try_from(n).map_err(|_| wrong())?),
+        (ColumnType::BigInt, talora::Value::Int(n)) => Value::I64(n),
         // An f32 widened to f64 comes back exactly.
         #[allow(clippy::cast_possible_truncation)]
-        (ColumnType::Real, talus::Value::Float(n)) => Value::F32(n as f32),
-        (ColumnType::Double, talus::Value::Float(n)) => Value::F64(n),
-        (ColumnType::Text | ColumnType::Varchar(_), talus::Value::Str(s)) => {
+        (ColumnType::Real, talora::Value::Float(n)) => Value::F32(n as f32),
+        (ColumnType::Double, talora::Value::Float(n)) => Value::F64(n),
+        (ColumnType::Text | ColumnType::Varchar(_), talora::Value::Str(s)) => {
             Value::Text(String::from_utf8(s.to_vec()).map_err(|_| decode(c.name, "UTF-8 text", &found))?)
         }
-        (ColumnType::Uuid, talus::Value::Str(s)) => Value::Uuid(
+        (ColumnType::Uuid, talora::Value::Str(s)) => Value::Uuid(
             std::str::from_utf8(s)
                 .ok()
                 .and_then(|s| uuid::Uuid::parse_str(s).ok())
                 .ok_or_else(|| decode(c.name, "a UUID", &found))?,
         ),
-        (ColumnType::Json, talus::Value::Str(s)) => {
+        (ColumnType::Json, talora::Value::Str(s)) => {
             Value::Json(serde_json::from_slice(s).map_err(|_| decode(c.name, "JSON", &found))?)
         }
-        (ColumnType::Timestamp, talus::Value::Int(n)) => Value::Timestamp(Utc.timestamp_nanos(n)),
+        (ColumnType::Timestamp, talora::Value::Int(n)) => Value::Timestamp(Utc.timestamp_nanos(n)),
         _ => return Err(wrong()),
     })
 }
@@ -638,14 +643,14 @@ impl Plan {
     fn of<M: Model<Shard = Unsharded>>(layout: &Layout, q: &Select<M>) -> Result<Self> {
         let t = M::TABLE;
         if q.is_locking() {
-            return Err(unsupported("row locks on TalusDB"));
+            return Err(unsupported("row locks on TaloraDB"));
         }
         let (newest_first, then) = match q.order_terms() {
             [] => (false, Vec::new()),
             [(c, desc), rest @ ..] if *c == layout.time => (*desc, rest.to_vec()),
             _ => {
                 return Err(unsupported(format!(
-                    "{}: TalusDB orders by time first: order by {} before any other column",
+                    "{}: TaloraDB orders by time first: order by {} before any other column",
                     t.name, t.columns[layout.time].name
                 )))
             }
@@ -690,7 +695,7 @@ impl Plan {
         let Expr::Cmp { col, op, arg } = e else {
             if let Expr::In { col, .. } | Expr::Null { col, .. } = e {
                 if *col == layout.time {
-                    return Err(unsupported("is_in or is_null on the time column of TalusDB"));
+                    return Err(unsupported("is_in or is_null on the time column of TaloraDB"));
                 }
             }
             return Ok(false);
@@ -709,7 +714,7 @@ impl Plan {
             CmpOp::Gt => self.start = self.start.max(n.saturating_add(1)),
             CmpOp::Ge => self.start = self.start.max(n),
             CmpOp::Ne | CmpOp::Like => {
-                return Err(unsupported("ne or like on the time column of TalusDB"));
+                return Err(unsupported("ne or like on the time column of TaloraDB"));
             }
         }
         Ok(true)
@@ -727,7 +732,7 @@ impl Plan {
     }
 }
 
-/// Lowers a filter over fields to TalusDB's.
+/// Lowers a filter over fields to TaloraDB's.
 fn lower(t: &TableDef, layout: &Layout, e: &Expr) -> Result<Filter> {
     let column = |col: usize| -> Result<&'static ColumnDef> {
         if col == layout.time {
@@ -747,7 +752,7 @@ fn lower(t: &TableDef, layout: &Layout, e: &Expr) -> Result<Filter> {
             let vals = args.iter().map(|v| Field::of(c, v)).collect::<Result<Vec<_>>>()?;
             // SQL's IN never matches NULL, whatever the list holds.
             let vals: Vec<Field> = vals.into_iter().flatten().collect();
-            let key = talus::field(c.name);
+            let key = talora::field(c.name);
             let any = if vals.is_empty() {
                 Filter::all().not()
             } else {
@@ -760,7 +765,7 @@ fn lower(t: &TableDef, layout: &Layout, e: &Expr) -> Result<Filter> {
             }
         }
         Expr::Null { col, negated } => {
-            let key = talus::field(column(*col)?.name);
+            let key = talora::field(column(*col)?.name);
             if *negated {
                 key.exists()
             } else {
@@ -771,11 +776,11 @@ fn lower(t: &TableDef, layout: &Layout, e: &Expr) -> Result<Filter> {
         Expr::Or(parts) => fold(t, layout, parts, Filter::or, false)?,
         Expr::Not(_) => {
             return Err(unsupported(
-                "not on TalusDB: it would match a NULL where SQL's NOT does not; write the opposite comparison",
+                "not on TaloraDB: it would match a NULL where SQL's NOT does not; write the opposite comparison",
             ))
         }
-        Expr::Match { .. } => return Err(unsupported("full-text search on TalusDB")),
-        Expr::Contains { .. } => return Err(unsupported("contains on TalusDB, which keeps no arrays")),
+        Expr::Match { .. } => return Err(unsupported("full-text search on TaloraDB")),
+        Expr::Contains { .. } => return Err(unsupported("contains on TaloraDB, which keeps no arrays")),
     })
 }
 
@@ -805,7 +810,7 @@ fn fold(
 }
 
 fn field_cmp(c: &ColumnDef, op: CmpOp, arg: &Value) -> Result<Filter> {
-    let key = talus::field(c.name);
+    let key = talora::field(c.name);
     if op == CmpOp::Like {
         let Value::Text(p) = arg else {
             return Err(unsupported("like with a pattern that is not text"));
@@ -830,10 +835,10 @@ fn field_cmp(c: &ColumnDef, op: CmpOp, arg: &Value) -> Result<Filter> {
 }
 
 /// `like` with a plain prefix (`"user.%"`) or no wildcard at all.
-fn like(key: &talus::FieldRef<'_>, c: &ColumnDef, p: &str) -> Result<Filter> {
+fn like(key: &talora::FieldRef<'_>, c: &ColumnDef, p: &str) -> Result<Filter> {
     let refuse = || {
         unsupported(format!(
-            "{}: like {p:?} on TalusDB, which takes a plain prefix such as \"user.%\" or no wildcard",
+            "{}: like {p:?} on TaloraDB, which takes a plain prefix such as \"user.%\" or no wildcard",
             c.name
         ))
     };
