@@ -66,7 +66,10 @@
 use std::path::Path;
 
 use chrono::{DateTime, TimeZone, Utc};
-use talus::{Durability, Filter, Options, Query, Reader, Talus, WriteBatch};
+use talus::{Filter, Query, Reader, Talus, WriteBatch};
+
+/// TalusDB's own options, for [`TalusDb::open_with`].
+pub use talus::{Durability, Options};
 
 use crate::aio::Offline;
 use crate::dialect::Postgres;
